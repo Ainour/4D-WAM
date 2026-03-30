@@ -536,6 +536,7 @@ class CustomLeRobotDataset(Dataset):
             actions=actions,
             caption=caption,
             state=state,
+            idx=idx
         )
         return sample
 

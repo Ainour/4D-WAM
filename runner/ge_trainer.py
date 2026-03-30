@@ -675,6 +675,16 @@ class Trainer:
                         loss_video = loss_video.mean(list(range(1, loss_video.ndim)))
                         # Average loss across batch dimension
                         loss_video = loss_video.mean()
+
+                        # # 在計算 loss 前後加這幾行（只在 debug 時開啟）
+                        # with torch.no_grad():
+                        #     x0_from_direct = latents                     # ground truth x0
+                        #     x0_from_pred   = noisy_latents - ss * pred   # 預測的 x0
+                            
+                        #     diff = (x0_from_pred - x0_from_direct).abs().mean().item()
+                        #     print(f"step {global_step} | x0 reconstruction MAE: {diff:.4f}")
+                        x0_from_pred   = noisy_latents - ss * pred
+                        
                     else:
                         loss_video = 0.
 

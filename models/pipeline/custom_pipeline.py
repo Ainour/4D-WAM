@@ -691,6 +691,27 @@ class CustomPipeline(DiffusionPipeline, FromSingleFileMixin):
         latent_width = width // self.vae_spatial_compression_ratio
         video_sequence_length = latent_num_frames * latent_height * latent_width
 
+
+        # ====================== 添加特征可视化 Hook ======================
+        self.saved_features = {}   # 用于保存你想看的层
+
+        def get_feature_hook(name):
+            def hook(module, input, output):
+                # output 是 hidden_states (B, L, C)
+                self.saved_features[name] = output.detach().cpu()
+                print(f"[VIS] Saved {name} | shape: {output.shape} | dtype: {output.dtype}")
+            return hook
+
+        # 推荐 hook 的位置（根据你的 transformer 实际结构调整）：
+        # 1. 最后一个 block（通常最有信息量）
+        target_layer = self.transformer.transformer_blocks[-1]          # 最后一个 Transformer block
+
+        # 2. 如果想看 attention 输出，可以试着 hook attention 子模块（如果有的话）
+        # target_layer = self.transformer.blocks[-1].attn   # 常见命名可能是 .attention 或 .attn
+
+        handle = target_layer.register_forward_hook(get_feature_hook("last_block"))
+        # =================================================================
+
         # 1. Check inputs. Raise error if not correct, skip for validation
 
         self._guidance_scale = guidance_scale
@@ -840,7 +861,7 @@ class CustomPipeline(DiffusionPipeline, FromSingleFileMixin):
                     # TODO: only compute video in the first most noisy timestep
                     compute_video = i == 0 or return_video
                     store_buffer = i == 0 and not return_video
-
+                    
                     if return_action:
                         action_timesteps = t.clone()
                         action_timesteps = action_timesteps.unsqueeze(-1).repeat(actions.shape[0], actions.shape[1])
@@ -898,6 +919,40 @@ class CustomPipeline(DiffusionPipeline, FromSingleFileMixin):
                         history_action_state=history_action_state_in,
                         condition_mask=conditioning_mask,
                     )[0]
+
+                    # heatmap1
+                    feat = self.saved_features["last_block"]
+                    unpacked = self._unpack_latents(
+                                feat.unsqueeze(0) if feat.dim() == 3 else feat,   # 保证有 batch dim
+                                num_frames=latent_num_frames,
+                                height=latent_height,
+                                width=latent_width,
+                                patch_size=self.transformer_spatial_patch_size,
+                                patch_size_t=self.transformer_temporal_patch_size
+                            )
+                    heatmap = unpacked.mean(dim=1).squeeze(0)   # (T, H, W)
+                    heatmap = (heatmap - heatmap.min()) / (heatmap.max() - heatmap.min() + 1e-8)
+
+                    import matplotlib.pyplot as plt
+                    plt.figure(figsize=(6,4))
+                    plt.imshow(heatmap[0].float().numpy(), cmap='viridis')   # 第一帧
+                    plt.title(f"Step {i} - Frame 0 Feature Heatmap")
+                    plt.colorbar()
+                    plt.savefig(f"heatmap_step_{i:03d}_frame0.png")
+                    plt.close()
+                    # heatmap1
+
+                    # heatmap2
+                    # attn_map = self.transformer.transformer_blocks[0].attn2.saved_attention_weights["attn_weights"]
+                    from visualize_attention import extract_attention_from_model, visualize_all_attention_maps
+
+                    attn_map = noise_pred['attention_maps']
+                    visualize_all_attention_maps(
+                        attn_map,
+                        save_dir=f"attention_vis/a",
+                        max_tokens=100,
+                        visualize_heads=True, 
+                    )
 
 
                     if store_buffer:

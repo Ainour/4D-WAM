@@ -175,3 +175,8 @@ logs/
 output/
 evaluation_results/
 evaluation_results/*
+attention_vis/*
+ckpts/*
+yrc_tool/data_prepare/data.pkl
+PATH_TO_SAVE_LOGS_AND_CHECKPOINTS/*
+see_image/*

@@ -3,6 +3,19 @@ import sys
 import argparse
 from utils import import_custom_class
 
+import debugpy
+
+# 允许 IDE 连接到 5678 端口
+debugpy.listen(("localhost", 5678))
+
+print("等待调试器连接...")
+
+# 暂停执行，直到你按下 VS Code 的调试按钮连接上
+debugpy.wait_for_client() 
+
+print("调试器已连接，开始执行！")
+
+
 
 def main():
 

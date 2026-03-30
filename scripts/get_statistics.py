@@ -7,6 +7,7 @@ import argparse
 
 
 def load_data(data_path, key="action"):
+    print(data_path)
     data = pd.read_parquet(data_path)
     data = np.stack([data[key][i] for i in range(data[key].shape[0])])
     # data = np.stack([data[key][i][0] for i in range(data[key].shape[0])])

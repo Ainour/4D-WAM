@@ -1,3 +1,10 @@
+import os
+os.environ["MUJOCO_GL"] = "egl"
+os.environ["PYOPENGL_PLATFORM"] = "egl"
+
+import sys
+sys.path.append('/mnt/data/nas/yangrc/project/LIBERO')
+
 import os, random, math
 from pathlib import Path
 from typing import Any, Dict, List

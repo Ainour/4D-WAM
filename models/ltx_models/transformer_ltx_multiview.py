@@ -114,10 +114,30 @@ class LTXVideoAttentionProcessor2_0:
         value = value.unflatten(2, (attn.heads, -1)).transpose(1, 2)
         
         
+        # # 原版
+        # hidden_states = F.scaled_dot_product_attention(
+        #     query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
+        # )
+        # hidden_states = hidden_states.transpose(1, 2).flatten(2, 3)
+        # hidden_states = hidden_states.to(query.dtype)
 
-        hidden_states = F.scaled_dot_product_attention(
-            query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
-        )
+        # if cross_view_attn or image_rotary_emb is None:
+        #     hidden_states = rearrange(hidden_states, 'b (v l) c -> (b v) l c', v=n_view)
+
+        # hidden_states = attn.to_out[0](hidden_states)
+        # hidden_states = attn.to_out[1](hidden_states)
+        # return hidden_states
+
+        # 手动版
+        scale = 1.0 / math.sqrt(query.size(-1))
+        attn_weights = torch.matmul(query, key.transpose(-2, -1)) * scale
+
+        if attention_mask is not None:
+            attn_weights = attn_weights + attention_mask
+
+        attn_weights = torch.softmax(attn_weights, dim=-1)   # ← 这就是我们想要的 Attention Map
+
+        hidden_states = torch.matmul(attn_weights, value)
         hidden_states = hidden_states.transpose(1, 2).flatten(2, 3)
         hidden_states = hidden_states.to(query.dtype)
 
@@ -126,6 +146,13 @@ class LTXVideoAttentionProcessor2_0:
 
         hidden_states = attn.to_out[0](hidden_states)
         hidden_states = attn.to_out[1](hidden_states)
+
+        # 新增：把 attention weights 保存到全局（或返回）
+        # 我们用一个简单的方式：存到 processor 自身属性里（后面 pipeline 可以访问）
+        if not hasattr(attn, "saved_attention_weights"):
+            attn.saved_attention_weights = {}
+        attn.saved_attention_weights["attn_weights"] = attn_weights.detach().cpu()
+
         return hidden_states
 
 
@@ -609,8 +636,27 @@ class LTXVideoTransformer3DModel(ModelMixin, ConfigMixin, FromOriginalModelMixin
 
         final_output = {}
 
+        # 收集 attention maps
+        # attention_maps = {}
+        # attn_map_video =  self.transformer_blocks[-1].attn2.saved_attention_weights.get('attn_weights')
+        # attn_map_action = self.action_blocks[-1].attn2.saved_attention_weights.get('attn_weights')
+        # attention_maps = {"video": attn_map_video, "action": attn_map_action}
+        
+        # # for block_idx, block in enumerate(self.transformer_blocks):
+        # #     if hasattr(block.attn1, 'saved_attention_weights'):
+        # #         attn1_weights = block.attn1.saved_attention_weights.get('attn_weights')
+        # #         if attn1_weights is not None:
+        # #             attention_maps[f'block_{block_idx}_self_attn'] = attn1_weights
+        # #     if hasattr(block.attn2, 'saved_attention_weights'):
+        # #         attn2_weights = block.attn2.saved_attention_weights.get('attn_weights')
+        # #         if attn2_weights is not None:
+        # #             attention_maps[f'block_{block_idx}_cross_attn'] = attn2_weights
+
+        # if attention_maps:
+        #     final_output['attention_maps'] = attention_maps.float()
+
         if store_buffer:
-            final_output['video_states_buffer'] = video_states_buffer
+            final_output['video_states_buffer'] = video_states_buffer.float()
 
         if return_video:
             scale_shift_values = self.scale_shift_table[None, None] + embedded_timestep[:, :, None]
@@ -641,7 +687,7 @@ class LTXVideoTransformer3DModel(ModelMixin, ConfigMixin, FromOriginalModelMixin
         if not return_dict:
             return (final_output,)
 
-        return Transformer2DModelOutput(sample=final_output)
+        return Transformer2DModelOutput(sample=final_output, attention_maps=final_output.get('attention_maps'))
 
 
 def apply_rotary_emb(x, freqs):
