@@ -307,3 +307,13 @@ robotwin_uncond_3cam_384_1e-4
   url={https://arxiv.org/abs/2603.16666}
 }
 ```
+## VGGT
+
+fastwam相关基础上，额外clone vggt并pip install /path/to/vggt
+
+### train
+修改 configs/model/fastwam_yrc_mot.yaml 下的 vggt_pretrained_path
+
+```bash
+bash scripts/train_zero1.sh 1(gpu卡数) task=libero_uncond_2cam224_1e-4_yrc_mot
+```
