@@ -242,3 +242,10 @@ manifest.json
 wandb/
 onelogger.err
 onelogger.log
+
+# yrc
+*.log
+yrc_camera
+yrc_camera/
+yrc_tools
+yrc_tools/

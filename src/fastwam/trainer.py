@@ -303,6 +303,11 @@ class Wan22Trainer:
         context = sample.get("context", None)
         context_mask = sample.get("context_mask", None)
 
+        vggt_image_is_pad = sample.get('vggt_image_is_pad', None)
+        if vggt_image_is_pad is not None:
+            if vggt_image_is_pad.dim() == 4:
+                vggt_image_is_pad = vggt_image_is_pad.unsqueeze(0).to('cuda')
+
         if not isinstance(video, torch.Tensor):
             raise TypeError(
                 f"Expected tensor video for evaluation, got {type(video)}. "
@@ -371,6 +376,7 @@ class Wan22Trainer:
             "context": context,
             "context_mask": context_mask,
             "action_horizon": action_horizon,
+            "vggt_image_is_pad": vggt_image_is_pad, 
         }
 
     @torch.no_grad()
