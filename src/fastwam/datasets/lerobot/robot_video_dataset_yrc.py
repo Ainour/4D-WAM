@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from omegaconf import DictConfig, OmegaConf
 
 from hydra.utils import instantiate
-from .base_lerobot_dataset import BaseLerobotDataset
+from .base_lerobot_dataset_yrc import BaseLerobotDataset
 from .utils.normalizer import save_dataset_stats_to_json, load_dataset_stats_from_json
 from ..dataset_utils import ResizeSmallestSideAspectPreserving, CenterCrop, Normalize
 from fastwam.utils.logging_config import get_logger
@@ -149,8 +149,8 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             video = video[self.video_sample_indices, :, :, :] # [T_video, C, H, W]
             T_video, C, H, W = video.shape
         image_is_pad = image_is_pad[self.video_sample_indices]
-
-        vggt_image_is_pad = sample['processed_vggt_images']['image'][self.video_sample_indices].to(torch.bfloat16)
+        
+        vggt_image_is_pad = sample['processed_vggt_images'][self.lerobot_dataset.image_meta[0]['key']][self.video_sample_indices].to(torch.bfloat16)
 
         video = video.view(num_cameras, T_video, C, H, W)  # [num_cameras, T_video, C, H, W]
         if self.concat_multi_camera == "robotwin":

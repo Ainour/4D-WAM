@@ -249,3 +249,15 @@ yrc_camera
 yrc_camera/
 yrc_tools
 yrc_tools/
+assets
+assets/
+evaluate_results_
+evaluate_results_/
+libero
+libero/
+runs_
+runs_/
+third_party/RoboTwin/assets
+third_party/RoboTwin/assets/
+yrc_see
+yrc_see/

@@ -221,8 +221,6 @@ def main() -> None:
             "num_layers": int(spatial_cfg["num_layers"]),
             "num_heads": int(spatial_cfg["num_heads"]),
             "attn_head_dim": int(spatial_cfg["attn_head_dim"]),
-            "text_dim": int(spatial_cfg["text_dim"]),
-            "freq_dim": int(spatial_cfg["freq_dim"]),
             "eps": float(spatial_cfg["eps"]),
         },
     }

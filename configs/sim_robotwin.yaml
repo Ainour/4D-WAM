@@ -40,7 +40,7 @@ EVALUATION:
 
 MULTIRUN:
   enabled: false
-  num_gpus: 8
+  num_gpus: 2
   max_tasks_per_gpu: 2
 
 hydra:

@@ -156,6 +156,7 @@ def load_wan22_ti2v_5b_components(
         raise ValueError("`dit_config` is required for Wan2.2-TI2V-5B loading.")
     validated_dit_config = _validate_dit_config(dit_config)
 
+    print(model_id)
     dit_model_config, text_config, vae_config, tokenizer_config = _resolve_configs(
         model_id=model_id,
         tokenizer_model_id=tokenizer_model_id,

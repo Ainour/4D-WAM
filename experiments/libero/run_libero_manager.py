@@ -4,6 +4,10 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
+import sys
+sys.path.append("/mnt/data/nas/yangrc/project/LIBERO")
+
+
 import hydra
 from hydra.core.hydra_config import HydraConfig
 from libero.libero import benchmark

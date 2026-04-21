@@ -19,7 +19,7 @@ EVALUATION:
   num_trials: 50
   output_dir: ./evaluate_results/libero/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
 
-  # Runtime behavior
+  # Runtime behaviors
   env_num: 1
   num_steps_wait: 30
   replan_steps: 10
