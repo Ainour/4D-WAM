@@ -28,6 +28,7 @@ class FastWAM(torch.nn.Module):
         action_expert: ActionDiT,
         spatial_expert: VGGT,
         spatial_projector: nn.Linear,
+        spatial_action_projector: nn.Linear, 
         mot: MoT,
         vae,
         text_encoder=None,
@@ -50,6 +51,7 @@ class FastWAM(torch.nn.Module):
         self.action_expert = action_expert
         self.spatial_expert = spatial_expert
         self.spatial_projector = spatial_projector
+        self.spatial_action_projector = spatial_action_projector
         self.mot = mot
         # Keep trainer compatibility: optimizer and freeze logic use `model.dit`.
         self.dit = self.mot
@@ -159,6 +161,7 @@ class FastWAM(torch.nn.Module):
             param.requires_grad = False
         hidden_size = 3072
         spatial_projector = nn.Linear(2048, hidden_size)
+        spatial_action_projector = nn.Linear(2048, 1024)
 
         if int(action_expert.num_heads) != int(video_expert.num_heads):
             raise ValueError("ActionDiT `num_heads` must match video expert for MoT mixed attention.")
@@ -178,6 +181,7 @@ class FastWAM(torch.nn.Module):
             action_expert=action_expert,
             spatial_expert=spatial_expert,
             spatial_projector=spatial_projector,
+            spatial_action_projector=spatial_action_projector, 
             mot=mot,
             vae=components.vae,
             text_encoder=components.text_encoder,
@@ -527,12 +531,17 @@ class FastWAM(torch.nn.Module):
 
         aggregated_tokens_list, ps_idx = self.spatial_expert.aggregator(sample["vggt_image_is_pad"][:, 0].unsqueeze(1))
         spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :]
-        spatial_tokens = self.spatial_projector(spatial_tokens)
+        spatial_video_tokens = self.spatial_projector(spatial_tokens)
+        spatial_action_tokens = self.spatial_action_projector(spatial_tokens)
         # video_tokens = self.spatial_fuser(video_tokens, spatial_tokens)
 
-        video_pre["context"] = torch.cat([video_pre['context'], spatial_tokens], dim=1)
-        padding = torch.ones(spatial_tokens.shape[0], video_pre["context_mask"].shape[1], spatial_tokens.shape[1], dtype=torch.bool, device=spatial_tokens.device)
+        video_pre["context"] = torch.cat([video_pre['context'], spatial_video_tokens], dim=1)
+        padding = torch.ones(spatial_video_tokens.shape[0], video_pre["context_mask"].shape[1], spatial_video_tokens.shape[1], dtype=torch.bool, device=spatial_video_tokens.device)
         video_pre["context_mask"] = torch.cat([video_pre['context_mask'], padding], dim=2)
+
+        action_pre["context"] = torch.cat([action_pre['context'], spatial_action_tokens], dim=1)
+        padding = torch.ones(spatial_action_tokens.shape[0], action_pre["context_mask"].shape[1], spatial_action_tokens.shape[1], dtype=torch.bool, device=spatial_action_tokens.device)
+        action_pre["context_mask"] = torch.cat([action_pre['context_mask'], padding], dim=2)
 
         attention_mask = self._build_mot_attention_mask(
             video_seq_len=video_tokens.shape[1],
@@ -620,6 +629,7 @@ class FastWAM(torch.nn.Module):
         context: torch.Tensor,
         context_mask: torch.Tensor,
         fuse_vae_embedding_in_latents: bool,
+        vggt_image_is_pad: torch.Tensor,
         gt_action: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         video_pre = self.video_expert.pre_dit(
@@ -637,6 +647,20 @@ class FastWAM(torch.nn.Module):
             context_mask=context_mask,
         )
 
+        aggregated_tokens_list, ps_idx = self.spatial_expert.aggregator(vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0))
+        spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :].to(video_pre['tokens'].dtype)
+        spatial_video_tokens = self.spatial_projector(spatial_tokens)
+        spatial_action_tokens = self.spatial_action_projector(spatial_tokens)
+        # video_tokens = self.spatial_fuser(video_tokens, spatial_tokens)
+
+        video_pre["context"] = torch.cat([video_pre['context'], spatial_video_tokens], dim=1)
+        padding = torch.ones(spatial_video_tokens.shape[0], video_pre["context_mask"].shape[1], spatial_video_tokens.shape[1], dtype=torch.bool, device=spatial_video_tokens.device)
+        video_pre["context_mask"] = torch.cat([video_pre['context_mask'], padding], dim=2)
+
+        action_pre["context"] = torch.cat([action_pre['context'], spatial_action_tokens], dim=1)
+        padding = torch.ones(spatial_action_tokens.shape[0], action_pre["context_mask"].shape[1], spatial_action_tokens.shape[1], dtype=torch.bool, device=spatial_action_tokens.device)
+        action_pre["context_mask"] = torch.cat([action_pre['context_mask'], padding], dim=2)
+        
         attention_mask = self._build_mot_attention_mask(
             video_seq_len=video_pre["tokens"].shape[1],
             action_seq_len=action_pre["tokens"].shape[1],
@@ -784,6 +808,7 @@ class FastWAM(torch.nn.Module):
         rand_device: str = "cpu",
         tiled: bool = False,
         test_action_with_infer_action: bool = True,
+        vggt_image_is_pad: Optional[torch.Tensor] = None,
     ) -> dict[str, Any]:
         self.eval()
         if test_action_with_infer_action:
@@ -924,6 +949,7 @@ class FastWAM(torch.nn.Module):
                 context_mask=context_mask,
                 fuse_vae_embedding_in_latents=fuse_flag,
                 gt_action=action,
+                vggt_image_is_pad=vggt_image_is_pad,
             )
             pred_video = pred_video_posi
             pred_action = pred_action_posi
@@ -1109,6 +1135,7 @@ class FastWAM(torch.nn.Module):
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         tiled: bool = False,
+        vggt_image_is_pad: Optional[torch.Tensor] = None, 
     ):
         return self.infer_joint(
             prompt=prompt,
@@ -1126,6 +1153,7 @@ class FastWAM(torch.nn.Module):
             seed=seed,
             rand_device=rand_device,
             tiled=tiled,
+            vggt_image_is_pad=vggt_image_is_pad
         )
 
     def save_checkpoint(self, path, optimizer=None, step=None):

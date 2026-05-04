@@ -14,7 +14,7 @@ from .schedulers.scheduler_continuous import WanContinuousFlowMatchScheduler
 
 from .yrc_spatial_dit import SpatialDiT
 from vggt.models.vggt import VGGT
-from .yrc_vggt_tools import CrossAttention
+from .yrc_vggt_tools import CrossAttention, EncoderDown, DecoderDown
 
 logger = get_logger(__name__)
 
@@ -27,6 +27,8 @@ class FastWAM(torch.nn.Module):
         video_expert,
         action_expert: ActionDiT,
         spatial_expert: SpatialDiT,
+        spatial_encoder: EncoderDown,
+        spatial_decoder: DecoderDown, 
         vggt: VGGT,
         mot: MoT,
         vae,
@@ -49,6 +51,8 @@ class FastWAM(torch.nn.Module):
         self.video_expert = video_expert
         self.action_expert = action_expert
         self.spatial_expert = spatial_expert
+        self.spatial_encoder = spatial_encoder
+        self.spatial_decoder = spatial_decoder
         self.vggt = vggt
         self.mot = mot
         # Keep trainer compatibility: optimizer and freeze logic use `model.dit`.
@@ -159,6 +163,9 @@ class FastWAM(torch.nn.Module):
         vggt = VGGT.from_pretrained(vggt_pretrained_path)
         for name, param in vggt.named_parameters():
             param.requires_grad = False
+        
+        spatial_encoder = EncoderDown()
+        spatial_decoder = DecoderDown()
         # hidden_size = 3072
         # spatial_projector = nn.Linear(2048, hidden_size)
 
@@ -179,6 +186,8 @@ class FastWAM(torch.nn.Module):
             video_expert=video_expert,
             action_expert=action_expert,
             spatial_expert=spatial_expert,
+            spatial_encoder=spatial_encoder,
+            spatial_decoder=spatial_decoder, 
             vggt=vggt,
             mot=mot,
             vae=components.vae,
@@ -435,6 +444,38 @@ class FastWAM(torch.nn.Module):
         # first_frame_tokens = min(video_tokens_per_frame, video_seq_len)
         # mask[video_seq_len:, :first_frame_tokens] = True
         mask[video_seq_len + spatial_seq_len:, video_seq_len: video_seq_len + spatial_seq_len] = True
+        first_frame_tokens = min(video_tokens_per_frame, video_seq_len)
+        mask[video_seq_len + spatial_seq_len:, :first_frame_tokens] = True
+        return mask
+
+    @torch.no_grad()
+    def _build_mot_attention_mask_decouple(
+        self,
+        video_seq_len: int,
+        action_seq_len: int,
+        spatial_seq_len: int, 
+        video_tokens_per_frame: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        total_seq_len = video_seq_len + spatial_seq_len + action_seq_len
+        mask = torch.zeros((total_seq_len, total_seq_len), dtype=torch.bool, device=device)
+
+        # video -> video
+        mask[:video_seq_len, :video_seq_len] = self.video_expert.build_video_to_video_mask(
+            video_seq_len=video_seq_len,
+            video_tokens_per_frame=video_tokens_per_frame,
+            device=device,
+        )
+        
+        # spatial
+        mask[video_seq_len: video_seq_len + spatial_seq_len, video_seq_len: video_seq_len + spatial_seq_len] = True
+        # action -> action
+        mask[video_seq_len + spatial_seq_len:, video_seq_len + spatial_seq_len:] = True
+        # action -> first-frame video only
+        first_frame_tokens = min(video_tokens_per_frame, video_seq_len)
+        mask[video_seq_len + spatial_seq_len:, :first_frame_tokens] = True
+        
+        mask[video_seq_len + spatial_seq_len:, video_seq_len: video_seq_len + spatial_seq_len] = True
         return mask
 
     def _compute_video_loss_per_sample(
@@ -477,7 +518,14 @@ class FastWAM(torch.nn.Module):
         return (video_loss_token * valid).sum(dim=1) / valid_sum
 
     def training_loss(self, sample, tiled: bool = False):
+        # 计时统计
+        import time
+        timings = {}
+        
+        t_start = time.time()
         inputs = self.build_inputs(sample, tiled=tiled)
+        timings['build_inputs'] = time.time() - t_start
+        
         input_latents = inputs["input_latents"]
         batch_size = input_latents.shape[0]
         context = inputs["context"]
@@ -486,6 +534,8 @@ class FastWAM(torch.nn.Module):
         action_is_pad = inputs["action_is_pad"]
         image_is_pad = inputs["image_is_pad"]
 
+        # video noise and scheduler
+        t_start = time.time()
         noise_video = torch.randn_like(input_latents)
         timestep_video = self.train_video_scheduler.sample_training_t(
             batch_size=batch_size,
@@ -494,10 +544,13 @@ class FastWAM(torch.nn.Module):
         )
         latents = self.train_video_scheduler.add_noise(input_latents, noise_video, timestep_video)
         target_video = self.train_video_scheduler.training_target(input_latents, noise_video, timestep_video)
+        timings['video_noise_schedule'] = time.time() - t_start
 
         if inputs["first_frame_latents"] is not None:
             latents[:, :, 0:1] = inputs["first_frame_latents"]
 
+        # action noise and scheduler
+        t_start = time.time()
         noise_action = torch.randn_like(action)
         timestep_action = self.train_action_scheduler.sample_training_t(
             batch_size=batch_size,
@@ -506,7 +559,10 @@ class FastWAM(torch.nn.Module):
         )
         noisy_action = self.train_action_scheduler.add_noise(action, noise_action, timestep_action)
         target_action = self.train_action_scheduler.training_target(action, noise_action, timestep_action)
+        timings['action_noise_schedule'] = time.time() - t_start
 
+        # pre_dit for video
+        t_start = time.time()
         video_pre = self.video_expert.pre_dit(
             x=latents,
             timestep=timestep_video,
@@ -515,31 +571,41 @@ class FastWAM(torch.nn.Module):
             action=action,
             fuse_vae_embedding_in_latents=inputs["fuse_vae_embedding_in_latents"],
         )
+        timings['video_pre_dit'] = time.time() - t_start
 
+        # pre_dit for action
+        t_start = time.time()
         action_pre = self.action_expert.pre_dit(
             action_tokens=noisy_action,
             timestep=timestep_action,
             context=context,
             context_mask=context_mask,
         )
+        timings['action_pre_dit'] = time.time() - t_start
 
         video_tokens = video_pre["tokens"]
         action_tokens = action_pre["tokens"]
 
-        aggregated_tokens_list_gt, ps_idx_gt = self.vggt.aggregator(sample["vggt_image_is_pad"])
-        spatial_tokens_gt = aggregated_tokens_list_gt[-1][:, 0, ps_idx_gt:, :]
-
+        # VGGT and spatial encoding
+        t_start = time.time()
         aggregated_tokens_list, ps_idx = self.vggt.aggregator(sample["vggt_image_is_pad"][:, 0].unsqueeze(1))
         spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :]
         spatial_pre = self.spatial_expert.pre_dit(spatial_tokens)
+        timings['vggt_spatial_encoding'] = time.time() - t_start
 
-        attention_mask = self._build_mot_attention_mask(
+        # build attention mask
+        t_start = time.time()
+        attention_mask = self._build_mot_attention_mask_decouple(
             video_seq_len=video_tokens.shape[1],    
             action_seq_len=action_tokens.shape[1],
             spatial_seq_len=spatial_tokens.shape[1],
             video_tokens_per_frame=int(video_pre["meta"]["tokens_per_frame"]),
             device=video_tokens.device,
         )
+        timings['build_attention_mask'] = time.time() - t_start
+
+        # MoT forward
+        t_start = time.time()
         tokens_out = self.mot(
             embeds_all={
                 "video": video_tokens,
@@ -568,12 +634,16 @@ class FastWAM(torch.nn.Module):
                 "spatial": spatial_pre["t_mod"],
             },
         )
+        timings['mot_forward'] = time.time() - t_start
 
+        # post_dit
+        t_start = time.time()
         pred_video = self.video_expert.post_dit(tokens_out["video"], video_pre)
-
         pred_action = self.action_expert.post_dit(tokens_out["action"], action_pre)
+        timings['post_dit'] = time.time() - t_start
 
-        loss_spatial = ((spatial_tokens_gt - tokens_out["spatial"])**2).mean()
+        # spatial decoder and loss
+        t_start = time.time()
 
         include_initial_video_step = inputs["first_frame_latents"] is None
         if inputs["first_frame_latents"] is not None:
@@ -603,13 +673,22 @@ class FastWAM(torch.nn.Module):
             action_loss_per_sample.device, dtype=action_loss_per_sample.dtype
         )
         loss_action = (action_loss_per_sample * action_weight).mean()
+        timings['loss_computation'] = time.time() - t_start
 
-        loss_total = self.loss_lambda_video * loss_video + self.loss_lambda_action * loss_action + loss_spatial
+        loss_total = self.loss_lambda_video * loss_video + self.loss_lambda_action * loss_action
         loss_dict = {
             "loss_video": self.loss_lambda_video * float(loss_video.detach().item()),
             "loss_action": self.loss_lambda_action * float(loss_action.detach().item()),
-            "loss_spatial": float(loss_spatial.detach().item()),
+            # "loss_spatial": float(loss_spatial.detach().item()),
         }
+        
+        # 打印各步骤执行时间
+        print(f"[FastWAM Training Timings]")
+        total_time = sum(timings.values()) * 1000
+        for k, v in timings.items():
+            print(f"  {k}: {v*1000:.2f}ms ({v*1000/total_time*100:.1f}%)")
+        print(f"  Total: {total_time:.2f}ms")
+        
         return loss_total, loss_dict
 
     @torch.no_grad()
@@ -645,7 +724,7 @@ class FastWAM(torch.nn.Module):
         spatial_pre = self.spatial_expert.pre_dit(spatial_tokens)
 
 
-        attention_mask = self._build_mot_attention_mask(
+        attention_mask = self._build_mot_attention_mask_decouple(
             video_seq_len=video_pre["tokens"].shape[1],
             action_seq_len=action_pre["tokens"].shape[1],
             spatial_seq_len=spatial_tokens.shape[1],
@@ -712,7 +791,7 @@ class FastWAM(torch.nn.Module):
             context_mask=context_mask,
         )
 
-        attention_mask = self._build_mot_attention_mask(
+        attention_mask = self._build_mot_attention_mask_decouple(
             video_seq_len=video_pre["tokens"].shape[1],
             action_seq_len=action_pre["tokens"].shape[1],
             video_tokens_per_frame=int(video_pre["meta"]["tokens_per_frame"]),
@@ -975,7 +1054,7 @@ class FastWAM(torch.nn.Module):
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         tiled: bool = False,
-        processed_vggt_images: Optional[torch.Tensor] = None, 
+        vggt_image_is_pad: Optional[torch.Tensor] = None, 
     ) -> dict[str, Any]:
         self.eval()
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
@@ -1016,7 +1095,7 @@ class FastWAM(torch.nn.Module):
         ).to(device=self.device, dtype=self.torch_dtype)
 
         input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
-        processed_vggt_images = processed_vggt_images.to(device=self.device, dtype=self.torch_dtype)
+        vggt_image_is_pad = vggt_image_is_pad.to(device=self.device, dtype=self.torch_dtype)
         first_frame_latents = self._encode_input_image_latents_tensor(input_image=input_image, tiled=tiled)
         fuse_flag = bool(getattr(self.video_expert, "fuse_vae_embedding_in_latents", False))
 
@@ -1064,16 +1143,20 @@ class FastWAM(torch.nn.Module):
         )
         video_seq_len = int(video_pre["tokens"].shape[1])
 
-        
+        aggregated_tokens_list, ps_idx = self.vggt.aggregator(vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0))
+        spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :]
+        spatial_pre = self.spatial_expert.pre_dit(spatial_tokens)
+        spatial_seq_len = spatial_tokens.shape[1]
 
-
-        attention_mask = self._build_mot_attention_mask(
+        attention_mask = self._build_mot_attention_mask_decouple(
             video_seq_len=video_seq_len,
             action_seq_len=latents_action.shape[1],
+            spatial_seq_len=spatial_tokens.shape[1],
             video_tokens_per_frame=int(video_pre["meta"]["tokens_per_frame"]),
             device=video_pre["tokens"].device,
         )
-        video_kv_cache = self.mot.prefill_video_cache(
+        
+        video_spatial_kv_cache = self.mot.prefill_video_spatial_cache(
             video_tokens=video_pre["tokens"],
             video_freqs=video_pre["freqs"],
             video_t_mod=video_pre["t_mod"],
@@ -1081,7 +1164,10 @@ class FastWAM(torch.nn.Module):
                 "context": video_pre["context"],
                 "mask": video_pre["context_mask"],
             },
-            video_attention_mask=attention_mask[:video_seq_len, :video_seq_len],
+            spatial_tokens=spatial_pre["tokens"],
+            spatial_freqs=spatial_pre["freqs"],
+            spatial_t_mod=spatial_pre["t_mod"],
+            video_spatial_attention_mask=attention_mask[:video_seq_len + spatial_seq_len, :video_seq_len + spatial_seq_len],
         )
 
         infer_timesteps_action, infer_deltas_action = self.infer_action_scheduler.build_inference_schedule(
@@ -1098,7 +1184,7 @@ class FastWAM(torch.nn.Module):
                 timestep_action=timestep_action,
                 context=context,
                 context_mask=context_mask,
-                video_kv_cache=video_kv_cache,
+                video_kv_cache=video_spatial_kv_cache,
                 attention_mask=attention_mask,
                 video_seq_len=video_seq_len,
             )
@@ -1185,3 +1271,4 @@ class FastWAM(torch.nn.Module):
 
     def forward(self, *args, **kwargs):
         return self.training_loss(*args, **kwargs)
+

@@ -339,6 +339,145 @@ class MoT(nn.Module):
             )
             kv_cache.append({"k": k, "v": v})
         return kv_cache
+    
+    def prefill_video_spatial_cache(
+        self,
+        video_tokens: torch.Tensor,
+        video_freqs: torch.Tensor,
+        video_t_mod: torch.Tensor,
+        video_context_payload: Optional[dict],
+        spatial_tokens: torch.Tensor,
+        spatial_freqs: torch.Tensor,
+        spatial_t_mod: torch.Tensor,
+        video_spatial_attention_mask: torch.Tensor,
+    ) -> tuple[list[dict[str, torch.Tensor]], list[dict[str, torch.Tensor]]]:
+        """Prefill video and spatial branches together and cache per-layer K/V.
+
+        Processes video and spatial tokens jointly through each layer (like `forward`),
+        then caches K/V from both branches separately for later action denoising.
+
+        Args:
+            video_tokens: Video tokens before layer 0, shape [B, Sv, D].
+            video_freqs: Video RoPE frequencies, shape [Sv, 1, rope_dim].
+            video_t_mod: Video time modulation tensor.
+            video_context_payload: Optional dict for video cross-attention.
+            spatial_tokens: Spatial tokens before layer 0, shape [B, Ssp, D].
+            spatial_freqs: Spatial RoPE frequencies, shape [Ssp, 1, rope_dim].
+            spatial_t_mod: Spatial time modulation tensor.
+            video_spatial_attention_mask: Joint [video+spatial] attention mask,
+                shape [Sv+Ssp, Sv+Ssp].
+
+        Returns:
+            A tuple of two layer-wise cache lists:
+                - video_kv_cache: video K/V per layer
+                - spatial_kv_cache: spatial K/V per layer
+            Each cache entry contains:
+                - `k`: key tensor [B, S, H*Dh]
+                - `v`: value tensor [B, S, H*Dh]
+        """
+        if "video" not in self.mixtures or "spatial" not in self.mixtures:
+            raise ValueError("MoT requires both `video` and `spatial` experts.")
+
+        video_seq_len = video_tokens.shape[1]
+        spatial_seq_len = spatial_tokens.shape[1]
+        total_seq_len = video_seq_len + spatial_seq_len
+
+        if video_spatial_attention_mask.shape != (total_seq_len, total_seq_len):
+            raise ValueError(
+                f"`video_spatial_attention_mask` must be [{total_seq_len}, {total_seq_len}], "
+                f"got {tuple(video_spatial_attention_mask.shape)}"
+            )
+
+        video_expert = self.mixtures["video"]
+        spatial_expert = self.mixtures["spatial"]
+
+        x_video = video_tokens
+        x_spatial = spatial_tokens
+        kv_cache: list[dict[str, torch.Tensor]] = []
+
+        for layer_idx in range(self.num_layers):
+            # --- Build Q/K/V for both branches ---
+            video_io = self._build_expert_attention_io(
+                expert=video_expert,
+                block=video_expert.blocks[layer_idx],
+                x=x_video,
+                freqs=video_freqs,
+                t_mod=video_t_mod,
+            )
+            spatial_io = self._build_expert_attention_io(
+                expert=spatial_expert,
+                block=spatial_expert.blocks[layer_idx],
+                x=x_spatial,
+                freqs=spatial_freqs,
+                t_mod=spatial_t_mod,
+            )
+
+            # Cache K/V for action denoising (follows forward's concat order)
+            kv_cache.append({
+                "k": torch.cat([video_io[1], spatial_io[1]], dim=1),
+                "v": torch.cat([video_io[2], spatial_io[2]], dim=1),
+            })
+
+            # --- Mixed attention on [video + spatial] jointly ---
+            q_cat = torch.cat([video_io[0], spatial_io[0]], dim=1)
+            k_cat = torch.cat([video_io[1], spatial_io[1]], dim=1)
+            v_cat = torch.cat([video_io[2], spatial_io[2]], dim=1)
+
+            mixed = self._mixed_attention(
+                q_cat=q_cat,
+                k_cat=k_cat,
+                v_cat=v_cat,
+                attention_mask=video_spatial_attention_mask,
+            )
+
+            # --- Split and apply post blocks (like forward) ---
+            mixed_video = mixed[:, :video_seq_len, :]
+            mixed_spatial = mixed[:, video_seq_len:, :]
+
+            x_video = self._apply_post_with_optional_checkpoint(
+                block=video_expert.blocks[layer_idx],
+                residual_x=video_io[3],
+                gate_msa=video_io[4],
+                shift_mlp=video_io[5],
+                scale_mlp=video_io[6],
+                gate_mlp=video_io[7],
+                use_gradient_checkpointing=video_io[8],
+                mixed_slice=mixed_video,
+                context_payload=video_context_payload,
+            )
+            x_spatial = self._apply_post_with_optional_checkpoint(
+                block=spatial_expert.blocks[layer_idx],
+                residual_x=spatial_io[3],
+                gate_msa=spatial_io[4],
+                shift_mlp=spatial_io[5],
+                scale_mlp=spatial_io[6],
+                gate_mlp=spatial_io[7],
+                use_gradient_checkpointing=spatial_io[8],
+                mixed_slice=mixed_spatial,
+                context_payload=None,
+            )
+
+        return kv_cache
+
+
+
+    def _validate_attention_mask(
+        self, mask: torch.Tensor, expected_seq_len: int, expert_name: str
+    ) -> None:
+        """Validate attention mask shape and alignment with token sequence."""
+        if mask.ndim != 2:
+            raise ValueError(
+                f"`{expert_name}_attention_mask` must be 2D [S,S], got shape {tuple(mask.shape)}"
+            )
+        if mask.shape[0] != mask.shape[1]:
+            raise ValueError(f"`{expert_name}_attention_mask` must be square, got shape {tuple(mask.shape)}")
+        if mask.shape[0] != expected_seq_len:
+            raise ValueError(
+                f"`{expert_name}_attention_mask` seq length mismatch: "
+                f"mask={mask.shape[0]} vs tokens={expected_seq_len}"
+            )
+
+
 
     def forward_action_with_video_cache(
         self,
@@ -425,6 +564,125 @@ class MoT(nn.Module):
             # Mixed attention: action queries attend to cached video K/V plus current action K/V.
             k_cat = torch.cat([k_video, k_action], dim=1)
             v_cat = torch.cat([v_video, v_action], dim=1)
+            mixed = self._mixed_attention(
+                q_cat=q_action,
+                k_cat=k_cat,
+                v_cat=v_cat,
+                attention_mask=action_attention_mask,
+            )
+            x = self._apply_post_with_optional_checkpoint(
+                block=block,
+                residual_x=residual_x,
+                gate_msa=gate_msa,
+                shift_mlp=shift_mlp,
+                scale_mlp=scale_mlp,
+                gate_mlp=gate_mlp,
+                use_gradient_checkpointing=use_gradient_checkpointing,
+                mixed_slice=mixed,
+                context_payload=action_context_payload,
+            )
+        return x
+    
+    def forward_action_with_video_spatial_cache(
+        self,
+        action_tokens: torch.Tensor,
+        action_freqs: torch.Tensor,
+        action_t_mod: torch.Tensor,
+        action_context_payload: Optional[dict],
+        video_kv_cache: list[dict[str, torch.Tensor]],
+        spatial_kv_cache: list[dict[str, torch.Tensor]],
+        attention_mask: torch.Tensor,
+        video_seq_len: int,
+        spatial_seq_len: int,
+    ) -> torch.Tensor:
+        """Run action branch with cached video K/V instead of recomputing video tokens.
+
+        Args:
+            action_tokens: Action tokens before layer 0, shape [B, Sa, D].
+            action_freqs: Action RoPE frequencies, shape [Sa, 1, rope_dim].
+            action_t_mod: Action time modulation tensor.
+            action_context_payload: Optional dict for action cross-attention.
+                - `context`: encoder states [B, L, D]
+                - `mask`: attention mask [B, Sa, L] or [B, 1, Sa, L]
+            video_kv_cache: Layer-wise cached video K/V from `prefill_video_cache`.
+            attention_mask: Joint [video+action] mask, shape [Sv+Sa, Sv+Sa].
+            video_seq_len: Video token count `Sv` in the joint sequence prefix.
+
+        Returns:
+            Updated action tokens after all layers, shape [B, Sa, D].
+        """
+        if "action" not in self.mixtures:
+            raise ValueError("MoT requires `action` expert for `forward_action_with_video_cache`.")
+        if len(video_kv_cache) != self.num_layers:
+            raise ValueError(
+                f"`video_kv_cache` must contain {self.num_layers} layers, got {len(video_kv_cache)}."
+            )
+        if attention_mask.ndim != 2:
+            raise ValueError(f"`attention_mask` must be 2D [S,S], got shape {tuple(attention_mask.shape)}")
+        if attention_mask.shape[0] != attention_mask.shape[1]:
+            raise ValueError(f"`attention_mask` must be square, got shape {tuple(attention_mask.shape)}")
+
+        action_seq_len = int(action_tokens.shape[1])
+        total_seq_len = int(video_seq_len) + action_seq_len
+        if attention_mask.shape[0] != total_seq_len:
+            raise ValueError(
+                "`attention_mask` seq length mismatch: "
+                f"mask={attention_mask.shape[0]} vs expected_total={total_seq_len}"
+            )
+        # Use the action query rows from the joint [video+action] mask.
+        action_attention_mask = attention_mask[video_seq_len:total_seq_len, :total_seq_len]
+
+        expert = self.mixtures["action"]
+        x = action_tokens
+        for layer_idx in range(self.num_layers):
+            block = expert.blocks[layer_idx]
+            # Action query/key/value are still step-dependent and must be recomputed each step.
+            (
+                q_action,
+                k_action,
+                v_action,
+                residual_x,
+                gate_msa,
+                shift_mlp,
+                scale_mlp,
+                gate_mlp,
+                use_gradient_checkpointing,
+            ) = self._build_expert_attention_io(
+                expert=expert,
+                block=block,
+                x=x,
+                freqs=action_freqs,
+                t_mod=action_t_mod,
+            )
+            layer_cache = video_kv_cache[layer_idx]
+            if "k" not in layer_cache or "v" not in layer_cache:
+                raise ValueError(
+                    f"`video_kv_cache[{layer_idx}]` must contain `k` and `v`."
+                )
+
+            k_video = layer_cache["k"]
+            v_video = layer_cache["v"]
+            if k_video.shape[1] != video_seq_len or v_video.shape[1] != video_seq_len:
+                raise ValueError(
+                    f"`video_kv_cache[{layer_idx}]` seq len mismatch, expected {video_seq_len}."
+                )
+                
+            layer_cache_spatial = spatial_kv_cache[layer_idx]
+            if "k" not in layer_cache_spatial or "v" not in layer_cache_spatial:
+                raise ValueError(
+                    f"`spatial_kv_cache[{layer_idx}]` must contain `k` and `v`."
+                )
+
+            k_spatial = layer_cache_spatial["k"]
+            v_spatial = layer_cache_spatial["v"]
+            if k_spatial.shape[1] != spatial_seq_len or v_spatial.shape[1] != spatial_seq_len:
+                raise ValueError(
+                    f"`video_kv_cache[{layer_idx}]` seq len mismatch, expected {spatial_seq_len}."
+                )
+
+            # Mixed attention: action queries attend to cached video K/V plus current action K/V.
+            k_cat = torch.cat([k_video, k_spatial, k_action], dim=1)
+            v_cat = torch.cat([v_video, v_spatial, v_action], dim=1)
             mixed = self._mixed_attention(
                 q_cat=q_action,
                 k_cat=k_cat,

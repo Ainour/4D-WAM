@@ -675,6 +675,7 @@ class Wan22Trainer:
 
             with self.accelerator.accumulate(self.model):
                 train_model = self.model if hasattr(self.model, "training_loss") else self.accelerator.unwrap_model(self.model)
+                metrics = self.evaluate()
 
                 with self.accelerator.autocast():
                     loss, loss_dict = train_model.training_loss(sample)

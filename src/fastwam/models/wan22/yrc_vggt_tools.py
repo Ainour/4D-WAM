@@ -166,3 +166,82 @@ def preprocess_images(image_list, target_size, mode='crop'): #  [B，[PLT]]
         if batch_images.dim() == 3:
             batch_images = batch_images.unsqueeze(0)
     return batch_images
+
+
+class CrossAttentionDown(nn.Module):
+    def __init__(self, dim=2048, heads=8, mlp_ratio=4):
+        super().__init__()
+
+        self.norm_q = nn.LayerNorm(dim)
+        self.norm_kv = nn.LayerNorm(dim)
+
+        self.attn = nn.MultiheadAttention(dim, heads, batch_first=True)
+
+        self.norm_out = nn.LayerNorm(dim)
+
+        hidden_dim = dim * mlp_ratio
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, dim)
+        )
+
+    def forward(self, q, k, v):
+        q = self.norm_q(q)
+        k = self.norm_kv(k)
+        v = self.norm_kv(v)
+
+        attn_out, _ = self.attn(q, k, v)
+        x = q + attn_out
+
+        x = x + self.mlp(self.norm_out(x))
+
+        return x
+    
+class EncoderDown(nn.Module):
+    def __init__(self, num_latent=128, dim=2048):
+        super().__init__()
+        self.latent_token = nn.Parameter(torch.randn(num_latent, dim))
+        self.cross_attn = CrossAttentionDown(dim)
+
+    def forward(self, F0):
+        """
+        F0: (B,1024,256)
+        """
+        B = F0.size(0)
+
+        latent_token = self.latent_token.unsqueeze(0).expand(B, -1, -1)
+
+        latent = self.cross_attn(
+            latent_token,  # (B,64,256)
+            F0,            # (B,1024,256)
+            F0
+        )
+
+        return latent  # (B,64,256)
+    
+
+class DecoderDown(nn.Module):
+    def __init__(self, num_spatial=1036, dim=2048):
+        super().__init__()
+        self.cross_attn = CrossAttentionDown(dim)
+
+        # learnable spatial query（也可以用 sin-cos）
+        self.spatial_query = nn.Parameter(torch.randn(num_spatial, dim))
+
+    def forward(self, latent):
+        """
+        latent: (B,64,256)
+        return: (B,1024,256)
+        """
+        B = latent.size(0)
+
+        query = self.spatial_query.unsqueeze(0).expand(B, -1, -1)
+
+        out = self.cross_attn(
+            query,   # (B,1024,256)
+            latent,  # (B,64,256)
+            latent
+        )
+
+        return out
