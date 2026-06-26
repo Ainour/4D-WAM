@@ -39,7 +39,7 @@ wandb:
   name: train
   group: null
   mode: offline
-  offline_dir: ./wandb
+  offline_dir: /mnt/data/nas/yangrc/wandb
 
 hydra:
   job:

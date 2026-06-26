@@ -270,6 +270,18 @@ class WorldActionRobotWinPolicy:
         if self.timing_enabled:
             self._timing_rollout["infer_s"] += time.perf_counter() - infer_t0
 
+        video = pred["video"]  # [C, T, H, W], range [-1, 1]
+        video = ((video + 1) * 127.5).clamp(0, 255).cpu().numpy().astype(np.uint8)
+        video = np.transpose(video, (1, 2, 3, 0))  # [T, H, W, C]
+        
+        import imageio
+        save_video_dir = "/mnt/data/nas/yangrc/see_all_"
+        imageio.mimwrite(
+            # f"{self.save_video_dir}/episode_{self.episode_count:04d}_step_{self.step_count:04d}.mp4",
+            f"{save_video_dir}/episode_{self.episode_count:04d}_step_{self.step_count:04d}.mp4",
+            video, fps=8
+        )
+    
         action_tensor = pred["action"]  # [T, D]
         action_chunk = self._denormalize_action(action_tensor)[0]  # [T, D]
         return action_chunk

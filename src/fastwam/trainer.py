@@ -144,7 +144,7 @@ class Wan22Trainer:
             name=self.cfg.wandb.name,
             group=None if self.cfg.wandb.group in (None, "null", "") else str(self.cfg.wandb.group),
             mode=self.cfg.wandb.mode,
-            dir=self.output_dir,
+            dir=self.cfg.wandb.get("offline_dir", self.output_dir),
         )
         logger.info(
             "Initialized wandb run: workspace=%s project=%s name=%s",
@@ -675,7 +675,6 @@ class Wan22Trainer:
 
             with self.accelerator.accumulate(self.model):
                 train_model = self.model if hasattr(self.model, "training_loss") else self.accelerator.unwrap_model(self.model)
-                metrics = self.evaluate()
 
                 with self.accelerator.autocast():
                     loss, loss_dict = train_model.training_loss(sample)

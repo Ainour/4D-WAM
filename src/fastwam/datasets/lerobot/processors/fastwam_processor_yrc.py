@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional, List, Literal
 
 import torch
+import torch.nn.functional as F
 import numpy as np
 from copy import deepcopy
 from ..utils.normalizer import LinearNormalizer, NormMode
@@ -241,6 +242,9 @@ class FastWAMProcessor(BaseProcessor):
         pixel_values = torch.stack(processed_images, dim=0) # [num_input_cameras, T, C, H, W]
         sample["original_images"] = original_images
         sample["processed_vggt_images"] = processed_vggt_images
+
+        # 2.5 LAM: prepare images for Latent Action Model (first camera, 224x224, [0,1])
+        sample["lam_images"] = self.lam_process(original_images)
         
         if self.num_output_cameras > pixel_values.shape[0]:
             out = torch.zeros((self.num_output_cameras,) + pixel_values.shape[1:], device=pixel_values.device, dtype=pixel_values.dtype)
@@ -444,3 +448,43 @@ class FastWAMProcessor(BaseProcessor):
                 images = images.unsqueeze(0)
 
         return images
+
+    def lam_process(self, original_images: dict):
+        """
+        Prepare images for the Latent Action Model (LAM) encoder.
+
+        LAM was trained at 256x256 resolution (see lam.yaml: resolution: 256).
+        The original preprocessing pipeline in starVLA VideoDataset:
+          raw video [T,H,W,C] uint8 -> /255.0 -> center crop to square
+          -> F.interpolate(256, mode='bicubic') -> [T, 256, 256, 3] float [0,1]
+
+        We use the first camera's images and resize to 256x256 with bicubic interpolation.
+
+        Args:
+            original_images: Dict[str, Tensor], {camera_key: [T, C, H, W] uint8 [0,255]}
+        Returns:
+            Tensor [T, 256, 256, 3] float32 [0,1]
+        """
+        # Use the first camera
+        first_camera_key = list(original_images.keys())[0]
+        images = original_images[first_camera_key]  # [T, C, H, W] uint8
+
+        # [T, C, H, W] uint8 -> [T, H, W, C] float32 [0,1]
+        # Matching starVLA's F.interpolate path: permute -> interpolate -> permute back
+        # Input: [T, C, H, W], need: [C, T, H, W] for F.interpolate
+        lam_images = images.float() / 255.0  # [T, C, H, W] float [0,1]
+
+        # Center crop to square (matching starVLA dataset.py line 209-213)
+        H, W = lam_images.shape[2], lam_images.shape[3]
+        if H != W:
+            square_len = min(H, W)
+            h_crop = (H - square_len) // 2
+            w_crop = (W - square_len) // 2
+            lam_images = lam_images[:, :, h_crop:h_crop + square_len, w_crop:w_crop + square_len]
+
+        # Resize to 256x256 with bicubic interpolation (matching F.interpolate mode='bicubic')
+        lam_images = lam_images.permute(1, 0, 2, 3)  # [C, T, H, W]
+        lam_images = F.interpolate(lam_images, size=(256, 256), mode='bicubic')  # [C, T, 256, 256]
+        lam_images = lam_images.permute(1, 2, 3, 0)  # [T, 256, 256, 3]
+
+        return lam_images

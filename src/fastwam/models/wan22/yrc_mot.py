@@ -20,8 +20,8 @@ class MoT(nn.Module):
         super().__init__()
         if not mixtures:
             raise ValueError("`mixtures` cannot be empty.")
-        if "video" not in mixtures or "action" not in mixtures:
-            raise ValueError("`mixtures` must include both 'video' and 'action' experts.")
+        # if "video" not in mixtures or "action" not in mixtures:
+        #     raise ValueError("`mixtures` must include both 'video' and 'action' experts.")
 
         self.mixtures = nn.ModuleDict(mixtures)
         self.expert_order = list(self.mixtures.keys())
@@ -791,6 +791,8 @@ class MoT(nn.Module):
             for name, seq_len in zip(self.expert_order, seq_lens):
                 # 4. split mixed attention output and apply post-attention blocks for each expert
                 end = start + seq_len
+                
+                # if name != "spatial":
                 mixed_slice = mixed[:, start:end, :]
                 cached_expert = cached[name]
                 block = cached_expert["block"]

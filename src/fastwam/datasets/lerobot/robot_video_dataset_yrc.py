@@ -152,6 +152,11 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         
         vggt_image_is_pad = sample['processed_vggt_images'][self.lerobot_dataset.image_meta[0]['key']][self.video_sample_indices].to(torch.bfloat16)
 
+        # LAM images: apply same frame sampling as video
+        lam_images = sample.get("lam_images", None)
+        # if lam_images is not None:
+        #     lam_images = lam_images[self.video_sample_indices]  # [T_video, 256, 256, 3]
+
         video = video.view(num_cameras, T_video, C, H, W)  # [num_cameras, T_video, C, H, W]
         if self.concat_multi_camera == "robotwin":
             if num_cameras != 3:
@@ -231,6 +236,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             "context_mask": context_mask,
             "image_is_pad": image_is_pad,
             "vggt_image_is_pad": vggt_image_is_pad, 
+            "lam_images": lam_images,
             "action_is_pad": sample["action_is_pad"],
             "proprio_is_pad": sample["proprio_is_pad"],
         }

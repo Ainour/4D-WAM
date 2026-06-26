@@ -144,7 +144,7 @@ class Wan22Trainer:
             name=self.cfg.wandb.name,
             group=None if self.cfg.wandb.group in (None, "null", "") else str(self.cfg.wandb.group),
             mode=self.cfg.wandb.mode,
-            dir=self.output_dir,
+            dir=self.cfg.wandb.get("offline_dir", self.output_dir),
         )
         logger.info(
             "Initialized wandb run: workspace=%s project=%s name=%s",
@@ -377,6 +377,7 @@ class Wan22Trainer:
             "context_mask": context_mask,
             "action_horizon": action_horizon,
             "vggt_image_is_pad": vggt_image_is_pad, 
+            "lam_images": sample.get("lam_images", None),
         }
 
     @torch.no_grad()
@@ -732,39 +733,39 @@ class Wan22Trainer:
                             wandb_payload[f"train/{key}"] = value
                         self._wandb_log(wandb_payload)
 
-                    if (
-                        self.eval_every > 0
-                        and self.val_dataset is not None
-                        and self.global_step % self.eval_every == 0
-                    ):
-                        metrics = self.evaluate()
-                        self.accelerator.wait_for_everyone()
-                        if metrics is not None and self.accelerator.is_main_process:
-                            description = "[eval] step=%d val_loss=%.4f infer_psnr=%.4f infer_ssim=%.4f" % (
-                                self.global_step,
-                                metrics["val_loss"],
-                                metrics["psnr_rd"],
-                                metrics["ssim_rd"],
-                            )
-                            if "action_l2" in metrics:
-                                description += " action_l2=%.4f" % metrics["action_l2"]
-                            if "action_l1" in metrics:
-                                description += " action_l1=%.4f" % metrics["action_l1"]
-                            logger.info(description)
-                            eval_payload = {
-                                "eval/val_loss": float(metrics["val_loss"]),
-                                "eval/psnr_rg": float(metrics["psnr_rg"]),
-                                "eval/ssim_rg": float(metrics["ssim_rg"]),
-                                "eval/psnr_rd": float(metrics["psnr_rd"]),
-                                "eval/ssim_rd": float(metrics["ssim_rd"]),
-                                "eval/psnr_dg": float(metrics["psnr_dg"]),
-                                "eval/ssim_dg": float(metrics["ssim_dg"]),
-                            }
-                            if "action_l2" in metrics:
-                                eval_payload["eval/action_l2"] = float(metrics["action_l2"])
-                            if "action_l1" in metrics:
-                                eval_payload["eval/action_l1"] = float(metrics["action_l1"])
-                            self._wandb_log(eval_payload)
+                    # if (
+                    #     self.eval_every > 0
+                    #     and self.val_dataset is not None
+                    #     and self.global_step % self.eval_every == 0
+                    # ):
+                    #     metrics = self.evaluate()
+                    #     self.accelerator.wait_for_everyone()
+                    #     if metrics is not None and self.accelerator.is_main_process:
+                    #         description = "[eval] step=%d val_loss=%.4f infer_psnr=%.4f infer_ssim=%.4f" % (
+                    #             self.global_step,
+                    #             metrics["val_loss"],
+                    #             metrics["psnr_rd"],
+                    #             metrics["ssim_rd"],
+                    #         )
+                    #         if "action_l2" in metrics:
+                    #             description += " action_l2=%.4f" % metrics["action_l2"]
+                    #         if "action_l1" in metrics:
+                    #             description += " action_l1=%.4f" % metrics["action_l1"]
+                    #         logger.info(description)
+                    #         eval_payload = {
+                    #             "eval/val_loss": float(metrics["val_loss"]),
+                    #             "eval/psnr_rg": float(metrics["psnr_rg"]),
+                    #             "eval/ssim_rg": float(metrics["ssim_rg"]),
+                    #             "eval/psnr_rd": float(metrics["psnr_rd"]),
+                    #             "eval/ssim_rd": float(metrics["ssim_rd"]),
+                    #             "eval/psnr_dg": float(metrics["psnr_dg"]),
+                    #             "eval/ssim_dg": float(metrics["ssim_dg"]),
+                    #         }
+                    #         if "action_l2" in metrics:
+                    #             eval_payload["eval/action_l2"] = float(metrics["action_l2"])
+                    #         if "action_l1" in metrics:
+                    #             eval_payload["eval/action_l1"] = float(metrics["action_l1"])
+                    #         self._wandb_log(eval_payload)
 
                     if self.save_every > 0 and self.global_step % self.save_every == 0:
                         ckpt_info = self.save_checkpoint()

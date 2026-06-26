@@ -1,9 +1,14 @@
 #!/bin/bash
 
+export DIFFSYNTH_MODEL_BASE_PATH="/mnt/data/nas/yangrc/project/FastWAM/checkpoints"
+
 LOG_FILE=/mnt/data/nas/yangrc/project/FastWAM/eval_robotwin.log
-TASKS="hanging_mug move_stapler_pad open_microwave place_can_basket turn_switch"
+# TASKS="hanging_mug move_stapler_pad open_microwave place_can_basket turn_switch"
+TASKS="hanging_mug"
 CKPT=/mnt/data/nas/yangrc/project/FastWAM/checkpoints/fastwam_release/robotwin_uncond_3cam_384.pt
 DATASET_STATS=/mnt/data/nas/yangrc/project/FastWAM/checkpoints/fastwam_release/robotwin_uncond_3cam_384_dataset_stats.json
+# CKPT=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select/2026-05-06_10-37-25/checkpoints/weights/step_029505.pt
+# DATASET_STATS=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select/2026-05-06_10-37-25/dataset_stats.json
 
 exec > >(tee -a "$LOG_FILE") 2>&1
 

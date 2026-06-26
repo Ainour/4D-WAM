@@ -473,8 +473,8 @@ class FastWAM(torch.nn.Module):
         mask[video_seq_len + spatial_seq_len:, video_seq_len + spatial_seq_len:] = True
         # action -> first-frame video only
         first_frame_tokens = min(video_tokens_per_frame, video_seq_len)
-        mask[video_seq_len + spatial_seq_len:, :first_frame_tokens] = True
-        
+        # mask[video_seq_len + spatial_seq_len:, :first_frame_tokens] = True
+        # action -> spatial
         mask[video_seq_len + spatial_seq_len:, video_seq_len: video_seq_len + spatial_seq_len] = True
         return mask
 
@@ -639,6 +639,7 @@ class FastWAM(torch.nn.Module):
         # post_dit
         t_start = time.time()
         pred_video = self.video_expert.post_dit(tokens_out["video"], video_pre)
+        pred_spatial = tokens_out["spatial"]
         pred_action = self.action_expert.post_dit(tokens_out["action"], action_pre)
         timings['post_dit'] = time.time() - t_start
 
@@ -660,6 +661,8 @@ class FastWAM(torch.nn.Module):
             loss_video_per_sample.device, dtype=loss_video_per_sample.dtype
         )
         loss_video = (loss_video_per_sample * video_weight).mean()
+        
+        loss_spatial = (1 - (F.normalize(spatial_tokens, dim=-1) * F.normalize(pred_spatial, dim=-1)).sum(-1)).mean()
 
         action_loss_token = F.mse_loss(pred_action.float(), target_action.float(), reduction="none").mean(dim=2) # [B, T]
         if action_is_pad is not None:
@@ -675,19 +678,20 @@ class FastWAM(torch.nn.Module):
         loss_action = (action_loss_per_sample * action_weight).mean()
         timings['loss_computation'] = time.time() - t_start
 
-        loss_total = self.loss_lambda_video * loss_video + self.loss_lambda_action * loss_action
+        # loss_total = self.loss_lambda_video * loss_video + self.loss_lambda_action * loss_action + loss_spatial
+        loss_total = self.loss_lambda_action * loss_action + loss_spatial
         loss_dict = {
-            "loss_video": self.loss_lambda_video * float(loss_video.detach().item()),
+            # "loss_video": self.loss_lambda_video * float(loss_video.detach().item()),
             "loss_action": self.loss_lambda_action * float(loss_action.detach().item()),
-            # "loss_spatial": float(loss_spatial.detach().item()),
+            "loss_spatial": float(loss_spatial.detach().item()),
         }
         
         # 打印各步骤执行时间
-        print(f"[FastWAM Training Timings]")
-        total_time = sum(timings.values()) * 1000
-        for k, v in timings.items():
-            print(f"  {k}: {v*1000:.2f}ms ({v*1000/total_time*100:.1f}%)")
-        print(f"  Total: {total_time:.2f}ms")
+        # print(f"[FastWAM Training Timings]")
+        # total_time = sum(timings.values()) * 1000
+        # for k, v in timings.items():
+        #     print(f"  {k}: {v*1000:.2f}ms ({v*1000/total_time*100:.1f}%)")
+        # print(f"  Total: {total_time:.2f}ms")
         
         return loss_total, loss_dict
 
@@ -1144,7 +1148,7 @@ class FastWAM(torch.nn.Module):
         video_seq_len = int(video_pre["tokens"].shape[1])
 
         aggregated_tokens_list, ps_idx = self.vggt.aggregator(vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0))
-        spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :]
+        spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :].to(video_pre['tokens'].dtype)
         spatial_pre = self.spatial_expert.pre_dit(spatial_tokens)
         spatial_seq_len = spatial_tokens.shape[1]
 
@@ -1164,7 +1168,7 @@ class FastWAM(torch.nn.Module):
                 "context": video_pre["context"],
                 "mask": video_pre["context_mask"],
             },
-            spatial_tokens=spatial_pre["tokens"],
+            spatial_tokens=spatial_tokens,
             spatial_freqs=spatial_pre["freqs"],
             spatial_t_mod=spatial_pre["t_mod"],
             video_spatial_attention_mask=attention_mask[:video_seq_len + spatial_seq_len, :video_seq_len + spatial_seq_len],
@@ -1186,7 +1190,7 @@ class FastWAM(torch.nn.Module):
                 context_mask=context_mask,
                 video_kv_cache=video_spatial_kv_cache,
                 attention_mask=attention_mask,
-                video_seq_len=video_seq_len,
+                video_seq_len=video_seq_len + spatial_seq_len,
             )
             pred_action = pred_action_posi
 

@@ -1,5 +1,5 @@
 # Basic experiment configuration
-policy_name: fastwam_policy
+policy_name: fastwam_policy_yrc_single
 task_name: null
 task_config: null
 ckpt_setting: null

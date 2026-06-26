@@ -648,9 +648,10 @@ class FastWAM(torch.nn.Module):
         )
 
         aggregated_tokens_list, ps_idx = self.spatial_expert.aggregator(vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0))
-        spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :].to(video_pre['tokens'].dtype)
-        spatial_video_tokens = self.spatial_projector(spatial_tokens)
-        spatial_action_tokens = self.spatial_action_projector(spatial_tokens)
+        spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :]
+        spatial_video_tokens = self.spatial_projector(spatial_tokens).to(video_pre['tokens'].dtype)
+        spatial_action_tokens = self.spatial_action_projector(spatial_tokens).to(video_pre['tokens'].dtype)
+
         # video_tokens = self.spatial_fuser(video_tokens, spatial_tokens)
 
         video_pre["context"] = torch.cat([video_pre['context'], spatial_video_tokens], dim=1)
@@ -768,6 +769,7 @@ class FastWAM(torch.nn.Module):
         video_kv_cache: list[dict[str, torch.Tensor]],
         attention_mask: torch.Tensor,
         video_seq_len: int,
+        spatial_action_tokens: torch.Tensor, 
     ) -> torch.Tensor:
         action_pre = self.action_expert.pre_dit(
             action_tokens=latents_action,
@@ -775,6 +777,11 @@ class FastWAM(torch.nn.Module):
             context=context,
             context_mask=context_mask,
         )
+
+        action_pre["context"] = torch.cat([action_pre['context'], spatial_action_tokens], dim=1)
+        padding = torch.ones(spatial_action_tokens.shape[0], action_pre["context_mask"].shape[1], spatial_action_tokens.shape[1], dtype=torch.bool, device=spatial_action_tokens.device)
+        action_pre["context_mask"] = torch.cat([action_pre['context_mask'], padding], dim=2)
+        
         action_tokens = self.mot.forward_action_with_video_cache(
             action_tokens=action_pre["tokens"],
             action_freqs=action_pre["freqs"],
@@ -807,7 +814,7 @@ class FastWAM(torch.nn.Module):
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         tiled: bool = False,
-        test_action_with_infer_action: bool = True,
+        test_action_with_infer_action: bool = False,
         vggt_image_is_pad: Optional[torch.Tensor] = None,
     ) -> dict[str, Any]:
         self.eval()
@@ -987,6 +994,7 @@ class FastWAM(torch.nn.Module):
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         tiled: bool = False,
+        vggt_image_is_pad: Optional[torch.Tensor] = None, 
     ) -> dict[str, Any]:
         self.eval()
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
@@ -1079,6 +1087,19 @@ class FastWAM(torch.nn.Module):
             video_tokens_per_frame=int(video_pre["meta"]["tokens_per_frame"]),
             device=video_pre["tokens"].device,
         )
+        
+        aggregated_tokens_list, ps_idx = self.spatial_expert.aggregator(vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0))
+        # spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :].to(video_pre['tokens'].dtype)
+        
+        spatial_tokens = aggregated_tokens_list[-1][:, 0, ps_idx:, :]
+        spatial_video_tokens = self.spatial_projector(spatial_tokens).to(video_pre['tokens'].dtype)
+        spatial_action_tokens = self.spatial_action_projector(spatial_tokens).to(video_pre['tokens'].dtype)
+
+        video_pre["context"] = torch.cat([video_pre['context'], spatial_video_tokens], dim=1)
+        padding = torch.ones(spatial_video_tokens.shape[0], video_pre["context_mask"].shape[1], spatial_video_tokens.shape[1], dtype=torch.bool, device=spatial_video_tokens.device)
+        video_pre["context_mask"] = torch.cat([video_pre['context_mask'], padding], dim=2)
+        
+        
         video_kv_cache = self.mot.prefill_video_cache(
             video_tokens=video_pre["tokens"],
             video_freqs=video_pre["freqs"],
@@ -1107,6 +1128,7 @@ class FastWAM(torch.nn.Module):
                 video_kv_cache=video_kv_cache,
                 attention_mask=attention_mask,
                 video_seq_len=video_seq_len,
+                spatial_action_tokens=spatial_action_tokens, 
             )
             pred_action = pred_action_posi
 
