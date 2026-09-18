@@ -918,7 +918,17 @@ class FastWAM(torch.nn.Module):
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         tiled: bool = False,
+        # ---- optional attention visualization (also via FASTWAM_ATTN_VIS_DIR) ----
+        vis_dir: Optional[str] = None,
+        vis_steps: Optional[list] = None,
+        vis_layers: Optional[list] = None,
+        vis_tag: str = "",
+        enable_attn_vis: Optional[bool] = None,
     ) -> dict[str, Any]:
+        import os
+
+        from .yrc_mot_attn_vis import resolve_attn_vis_config, save_action_attention_visualizations
+
         self.eval()
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
             raise ValueError(
@@ -1021,14 +1031,34 @@ class FastWAM(torch.nn.Module):
             video_attention_mask=attention_mask[:video_seq_len, :video_seq_len],
         )
 
+        vis_cfg = resolve_attn_vis_config(
+            vis_dir=vis_dir,
+            vis_steps=vis_steps,
+            vis_layers=vis_layers,
+            num_inference_steps=num_inference_steps,
+            num_layers=self.mot.num_layers,
+            enable_attn_vis=enable_attn_vis,
+        )
+        grid = video_pre["meta"]["grid_size"]
+        video_grid_hw = (int(grid[1]), int(grid[2]))
+        video_tpf = int(video_pre["meta"]["tokens_per_frame"])
+
         infer_timesteps_action, infer_deltas_action = self.infer_action_scheduler.build_inference_schedule(
             num_inference_steps=num_inference_steps,
             device=self.device,
             dtype=latents_action.dtype,
             shift_override=sigma_shift,
         )
-        for step_t_action, step_delta_action in zip(infer_timesteps_action, infer_deltas_action):
+        for step_idx, (step_t_action, step_delta_action) in enumerate(
+            zip(infer_timesteps_action, infer_deltas_action)
+        ):
             timestep_action = step_t_action.unsqueeze(0).to(dtype=latents_action.dtype, device=self.device)
+
+            record_this = vis_cfg is not None and step_idx in vis_cfg["vis_steps"]
+            if record_this:
+                self.mot.enable_record(layers=vis_cfg["vis_layers"])
+            else:
+                self.mot.disable_record()
 
             pred_action_posi = self._predict_action_noise_with_cache(
                 latents_action=latents_action,
@@ -1041,8 +1071,30 @@ class FastWAM(torch.nn.Module):
             )
             pred_action = pred_action_posi
 
+            if record_this:
+                weights = self.mot.get_and_reset_attention_weights()
+                step_dir = os.path.join(vis_cfg["vis_dir"], f"infer_action_{vis_tag}".rstrip("_"))
+                for info in weights:
+                    if info["layer_idx"] not in vis_cfg["vis_layers"]:
+                        continue
+                    save_action_attention_visualizations(
+                        attn_info=info,
+                        save_dir=step_dir,
+                        step_idx=step_idx,
+                        layer_idx=int(info["layer_idx"]),
+                        input_image=input_image,
+                        vggt_image=None,
+                        video_grid_hw=video_grid_hw,
+                        video_tokens_per_frame=video_tpf,
+                        tag=vis_tag,
+                        spatial_latent_to_patch_attn=None,
+                        spatial_raw_tokens=None,
+                    )
+                self.mot.disable_record()
+
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)
 
+        self.mot.disable_record()
         return {
             "action": latents_action[0].detach().to(device="cpu", dtype=torch.float32),
         }

@@ -261,3 +261,14 @@ third_party/RoboTwin/assets
 third_party/RoboTwin/assets/
 yrc_see
 yrc_see/
+
+# Local eval / attn dumps (do not commit)
+attn_collect_*/
+attn_vis_*/
+attn_compare_*/
+_nas_bak*/
+tmp_preview/
+diag_out/
+.cursor/
+z_tokens
+*.log

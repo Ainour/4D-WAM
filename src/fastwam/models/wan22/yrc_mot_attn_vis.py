@@ -1,0 +1,461 @@
+"""Attention visualization for MoT action ↔ video / spatial (3D) attention.
+
+Latent view
+  - Heatmaps with BOTH axes as latent/token indices; cell = attention weight.
+  - Separate panels per modality (vision/video, spatial, action), width ∝ length.
+
+Image view
+  - Video: Wan latent grid (when tokens map to HxW).
+  - Spatial: project action→spatial-latents through Perceiver latent→patch
+    attention onto the VGGT image (not a fake reshape of latents).
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import torch
+
+from fastwam.utils.logging_config import get_logger
+
+logger = get_logger(__name__)
+
+MODALITY_DISPLAY = {
+    "video": "vision/video",
+    "spatial": "spatial",
+    "action": "action",
+    "depth": "depth",
+}
+MODALITY_COLORS = {
+    "video": "#4C72B0",
+    "spatial": "#55A868",
+    "action": "#C44E52",
+    "depth": "#8172B3",
+}
+
+
+_ATTN_VIS_CALLS = 0
+
+
+def resolve_attn_vis_config(
+    vis_dir: Optional[str] = None,
+    vis_steps: Optional[Sequence[int]] = None,
+    vis_layers: Optional[Sequence[int]] = None,
+    num_inference_steps: int = 20,
+    num_layers: int = 30,
+    enable_attn_vis: Optional[bool] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve attn-vis config.
+
+    Rate limits (process-local, for full RoboTwin eval):
+      FASTWAM_ATTN_VIS_MAX_CALLS  max infer_action dumps (default: unlimited)
+    """
+    global _ATTN_VIS_CALLS
+
+    if enable_attn_vis is False:
+        return None
+
+    root = vis_dir or os.environ.get("FASTWAM_ATTN_VIS_DIR") or os.environ.get("ATTN_VIS_DIR")
+    if not root:
+        return None
+
+    max_raw = os.environ.get("FASTWAM_ATTN_VIS_MAX_CALLS", "").strip()
+    if max_raw:
+        max_calls = int(max_raw)
+        if _ATTN_VIS_CALLS >= max_calls:
+            return None
+
+    if vis_steps is None:
+        raw = os.environ.get("FASTWAM_ATTN_VIS_STEPS", "0,-1")
+        vis_steps = [int(x) for x in raw.split(",") if x.strip() != ""]
+    if vis_layers is None:
+        raw = os.environ.get("FASTWAM_ATTN_VIS_LAYERS", "0,14,29")
+        vis_layers = [int(x) for x in raw.split(",") if x.strip() != ""]
+
+    steps: List[int] = []
+    for s in vis_steps:
+        s = int(s)
+        if s < 0:
+            s = num_inference_steps + s
+        if 0 <= s < num_inference_steps:
+            steps.append(s)
+    layers = sorted({int(l) for l in vis_layers if 0 <= int(l) < num_layers})
+    if not steps or not layers:
+        logger.warning("Attention vis enabled but no valid steps/layers; skipping.")
+        return None
+
+    _ATTN_VIS_CALLS += 1
+    return {
+        "vis_dir": root,
+        "vis_steps": set(steps),
+        "vis_layers": set(layers),
+        "call_idx": _ATTN_VIS_CALLS,
+    }
+
+
+def _to_uint8_image(image: torch.Tensor) -> np.ndarray:
+    x = image.detach().float().cpu()
+    if x.ndim == 4:
+        x = x[0]
+    if x.ndim != 3:
+        raise ValueError(f"Expected CHW image, got {tuple(x.shape)}")
+    if x.shape[0] in (1, 3):
+        x = x.permute(1, 2, 0)
+    x = x.numpy()
+    if x.min() < -0.01:
+        x = (x + 1.0) * 0.5
+    x = np.clip(x, 0.0, 1.0)
+    return (x * 255.0).astype(np.uint8)
+
+
+def _overlay_heatmap_sharp(
+    image_hwc: np.ndarray,
+    heat: np.ndarray,
+    alpha: float = 0.55,
+) -> np.ndarray:
+    """NEAREST upsample (no blur) + attention-gated blend."""
+    import matplotlib.cm as cm
+    from PIL import Image as PILImage
+
+    h, w = image_hwc.shape[:2]
+    heat = np.asarray(heat, dtype=np.float32)
+    heat = heat - heat.min()
+    heat = heat / (float(heat.max()) + 1e-8)
+    heat_img = PILImage.fromarray((heat * 255).astype(np.uint8)).resize(
+        (w, h), resample=PILImage.NEAREST
+    )
+    heat_r = np.asarray(heat_img).astype(np.float32) / 255.0
+    colored = cm.magma(heat_r)[..., :3]
+    base = image_hwc.astype(np.float32) / 255.0
+    if base.shape[-1] == 1:
+        base = np.repeat(base, 3, axis=-1)
+    weight = alpha * heat_r[..., None]
+    out = (1.0 - weight) * base + weight * colored
+    return (np.clip(out, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _infer_patch_grid(n_tokens: int, image_hw: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+    """Infer (ph, pw) for VGGT/DINO patch tokens (patch=14)."""
+    if image_hw is not None:
+        h, w = image_hw
+        ph, pw = max(h // 14, 1), max(w // 14, 1)
+        if ph * pw == n_tokens:
+            return ph, pw
+        # multi-view packed: V * ph * pw
+        if ph * pw > 0 and n_tokens % (ph * pw) == 0:
+            return ph, pw
+    side = int(round(np.sqrt(n_tokens)))
+    if side * side == n_tokens:
+        return side, side
+    for h in range(int(np.sqrt(n_tokens)) + 1, 0, -1):
+        if n_tokens % h == 0:
+            return h, n_tokens // h
+    return None
+
+
+def _action_key_slices(
+    expert_order: Sequence[str],
+    seq_lens: Sequence[int],
+) -> Dict[str, slice]:
+    out: Dict[str, slice] = {}
+    start = 0
+    for name, n in zip(expert_order, seq_lens):
+        out[name] = slice(start, start + int(n))
+        start += int(n)
+    return out
+
+
+def extract_action_to_key_attn(
+    attn_info: Dict[str, Any],
+) -> Tuple[np.ndarray, Dict[str, slice], List[str], List[int]]:
+    attn = attn_info["attn_weights_avg"][0].float().cpu().numpy()  # (Sq, Sk)
+    key_order = list(attn_info.get("key_expert_order") or attn_info["expert_order"])
+    key_lens = [int(x) for x in (attn_info.get("key_seq_lens") or attn_info["seq_lens"])]
+    key_slices = _action_key_slices(key_order, key_lens)
+
+    query_mode = attn_info.get("query_mode", "auto")
+    if query_mode == "action_only" or (query_mode == "auto" and attn.shape[0] != attn.shape[1]):
+        action_attn = attn
+    elif "action" in key_slices:
+        action_attn = attn[key_slices["action"], :]
+    else:
+        action_attn = attn[-key_lens[-1] :, :]
+
+    return action_attn, key_slices, key_order, key_lens
+
+
+def _ordered_modalities(
+    key_order: Sequence[str],
+    key_slices: Dict[str, slice],
+) -> List[str]:
+    preferred = ["video", "spatial", "depth", "action"]
+    names = [n for n in preferred if n in key_slices]
+    for n in key_order:
+        if n in key_slices and n not in names:
+            names.append(n)
+    return names
+
+
+def _as_numpy_2d(x: Union[torch.Tensor, np.ndarray, None]) -> Optional[np.ndarray]:
+    if x is None:
+        return None
+    if isinstance(x, torch.Tensor):
+        x = x.detach().float().cpu().numpy()
+    x = np.asarray(x, dtype=np.float32)
+    while x.ndim > 2:
+        x = x[0]
+    return x
+
+
+def save_action_attention_visualizations(
+    attn_info: Dict[str, Any],
+    save_dir: str,
+    step_idx: int,
+    layer_idx: int,
+    input_image: Optional[torch.Tensor] = None,
+    vggt_image: Optional[torch.Tensor] = None,
+    video_grid_hw: Optional[Tuple[int, int]] = None,
+    video_tokens_per_frame: Optional[int] = None,
+    tag: str = "",
+    spatial_latent_to_patch_attn: Union[torch.Tensor, np.ndarray, None] = None,
+    spatial_raw_tokens: Optional[int] = None,
+) -> None:
+    """Save latent index×index heatmaps and image overlays."""
+    import matplotlib.pyplot as plt
+    from matplotlib.gridspec import GridSpec
+
+    action_attn, key_slices, key_order, key_lens = extract_action_to_key_attn(attn_info)
+    # action_attn: (Sa, Sk) — Sa = action latent indices, Sk = concatenated key indices
+    sa, sk = action_attn.shape
+    prefix = f"step{step_idx:02d}_layer{layer_idx:02d}"
+    if tag:
+        prefix = f"{tag}_{prefix}"
+
+    latent_dir = os.path.join(save_dir, "latent")
+    image_dir = os.path.join(save_dir, "image")
+    os.makedirs(latent_dir, exist_ok=True)
+    os.makedirs(image_dir, exist_ok=True)
+
+    modal_names = _ordered_modalities(key_order, key_slices)
+    modal_lens = {n: int(key_slices[n].stop - key_slices[n].start) for n in modal_names}
+    masses = [float(action_attn[:, key_slices[n]].sum(axis=-1).mean()) for n in modal_names]
+
+    # =====================================================================
+    # Numeric dump: action→key attention (softmax over keys, not values)
+    # =====================================================================
+    numeric_dir = os.path.join(save_dir, "numeric")
+    os.makedirs(numeric_dir, exist_ok=True)
+    npz_payload: Dict[str, Any] = {
+        "action_to_key_attn": np.asarray(action_attn, dtype=np.float32),  # (Sa, Sk)
+        "key_expert_order": np.asarray(key_order),
+        "key_seq_lens": np.asarray(key_lens, dtype=np.int32),
+        "modality_names": np.asarray(modal_names),
+        "modality_mass_mean": np.asarray(masses, dtype=np.float32),
+        "layer_idx": np.int32(layer_idx),
+        "step_idx": np.int32(step_idx),
+        "query_mode": np.asarray(str(attn_info.get("query_mode", ""))),
+        "note": np.asarray(
+            "action_to_key_attn[i,j] = attention weight from action query i onto key j "
+            "(softmax over keys; values are only used to form the attended output)"
+        ),
+    }
+    for name in modal_names:
+        sl = key_slices[name]
+        npz_payload[f"key_slice_{name}_start"] = np.int32(sl.start)
+        npz_payload[f"key_slice_{name}_stop"] = np.int32(sl.stop)
+        # Per-action mass on this modality + mean key profile
+        mod = action_attn[:, sl]
+        npz_payload[f"action_to_{name}_mass"] = np.asarray(mod.sum(axis=-1), dtype=np.float32)  # (Sa,)
+        npz_payload[f"action_to_{name}_mean"] = np.asarray(mod.mean(axis=0), dtype=np.float32)  # (Nk,)
+
+    # Also keep head-averaged full buffer shape metadata if present
+    raw_avg = attn_info.get("attn_weights_avg")
+    if isinstance(raw_avg, torch.Tensor):
+        npz_payload["attn_weights_avg_shape"] = np.asarray(tuple(raw_avg.shape), dtype=np.int32)
+
+    # =====================================================================
+    # Latent: ONE combined Sa × Sk matrix; mark modality spans in total keys
+    # =====================================================================
+    fig_w = max(12.0, 0.035 * sk + 5.0)
+    fig = plt.figure(figsize=(fig_w, 5.6))
+    gs = GridSpec(1, 2, width_ratios=[4.0, 1.0], wspace=0.28)
+    ax = fig.add_subplot(gs[0, 0])
+    im = ax.imshow(
+        action_attn,
+        cmap="magma",
+        aspect="auto",
+        interpolation="nearest",
+        origin="upper",
+    )
+    # Boundaries + span labels on the total key axis
+    for name in modal_names:
+        sl = key_slices[name]
+        n = modal_lens[name]
+        if sl.start > 0:
+            ax.axvline(sl.start - 0.5, color="white", linewidth=1.4)
+        mid = 0.5 * (sl.start + sl.stop - 1)
+        ax.text(
+            mid,
+            -0.03 * sa,
+            f"{MODALITY_DISPLAY.get(name, name)}\n"
+            f"[{sl.start}:{sl.stop})  N={n}",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+            fontweight="bold",
+            color="white",
+            bbox=dict(
+                boxstyle="round,pad=0.3",
+                facecolor=MODALITY_COLORS.get(name, "#666666"),
+                edgecolor="none",
+                alpha=0.95,
+            ),
+            clip_on=False,
+        )
+    ax.set_xlim(-0.5, sk - 0.5)
+    ax.set_ylim(sa - 0.5, -0.5)
+    ax.set_xlabel(f"total key latent index  (Sk={sk}, concatenated)")
+    ax.set_ylabel(f"action latent index  (Sa={sa})")
+    ax.set_yticks(np.linspace(0, max(sa - 1, 0), num=min(sa, 8), dtype=int))
+    # X ticks at modality starts + end
+    xticks = [key_slices[n].start for n in modal_names] + [sk - 1]
+    ax.set_xticks(sorted(set(xticks)))
+    fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02, label="attention")
+    ax.set_title("cell = attention  |  colored labels = modality spans in total keys")
+
+    ax2 = fig.add_subplot(gs[0, 1])
+    labels = [
+        f"{MODALITY_DISPLAY.get(n, n)}\n[{key_slices[n].start}:{key_slices[n].stop})\nN={modal_lens[n]}"
+        for n in modal_names
+    ]
+    colors = [MODALITY_COLORS.get(n, "#888888") for n in modal_names]
+    ax2.barh(range(len(modal_names) - 1, -1, -1), masses[::-1], color=colors[::-1])
+    ax2.set_yticks(range(len(modal_names) - 1, -1, -1))
+    ax2.set_yticklabels(labels[::-1], fontsize=8)
+    ax2.set_xlim(0.0, 1.05)
+    ax2.set_xlabel("mean mass")
+    ax2.set_title("routing")
+    for yi, m in zip(range(len(modal_names) - 1, -1, -1), masses[::-1]):
+        ax2.text(m + 0.02, yi, f"{m:.3f}", va="center", fontsize=9)
+    fig.suptitle(
+        f"Action → all keys (one matrix) · step={step_idx} layer={layer_idx}",
+        fontsize=13,
+        y=1.02,
+    )
+    fig.tight_layout()
+    fig.savefig(os.path.join(latent_dir, f"{prefix}_matrix.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    # =====================================================================
+    # Image · vision/video (Wan grid)
+    # =====================================================================
+    if "video" in key_slices and input_image is not None and video_grid_hw is not None:
+        h, w = video_grid_hw
+        tpf = int(video_tokens_per_frame or (h * w))
+        tpf = min(tpf, modal_lens["video"])
+        # Mean over action queries → video tokens of first frame
+        video_mat = action_attn[:, key_slices["video"]]  # (Sa, Sv)
+        first = video_mat.mean(axis=0)[:tpf]
+        if first.size == h * w:
+            heat = first.reshape(h, w)
+            base = _to_uint8_image(input_image)
+            overlay = _overlay_heatmap_sharp(base, heat)
+            fig, axes = plt.subplots(1, 3, figsize=(13, 4.0))
+            axes[0].imshow(base)
+            axes[0].set_title("Wan input")
+            axes[0].axis("off")
+            im1 = axes[1].imshow(heat, cmap="magma", interpolation="nearest")
+            axes[1].set_title(f"Action→vision grid {h}×{w}\n(mean over action indices)")
+            axes[1].set_xlabel("grid w index")
+            axes[1].set_ylabel("grid h index")
+            fig.colorbar(im1, ax=axes[1], fraction=0.046)
+            axes[2].imshow(overlay)
+            axes[2].set_title("Overlay on Wan image\n(NEAREST, gated)")
+            axes[2].axis("off")
+            fig.suptitle(f"Image · vision/video · step={step_idx} layer={layer_idx}", fontsize=12)
+            fig.tight_layout()
+            fig.savefig(os.path.join(image_dir, f"{prefix}_video.png"), dpi=150, bbox_inches="tight")
+            plt.close(fig)
+            npz_payload["video_first_frame_attn"] = np.asarray(first, dtype=np.float32)
+            npz_payload["video_grid_hw"] = np.asarray([h, w], dtype=np.int32)
+
+    # =====================================================================
+    # Image · spatial projected via Perceiver: action→latent → patch → image
+    # =====================================================================
+    if "spatial" in key_slices and vggt_image is not None:
+        vggt_u8 = _to_uint8_image(vggt_image)
+        spatial_mat = action_attn[:, key_slices["spatial"]]  # (Sa, M)
+        m = spatial_mat.shape[1]
+        a2s = spatial_mat.mean(axis=0)  # (M,) mean over action indices
+        a2s_n = a2s / (a2s.sum() + 1e-8)
+        npz_payload["spatial_latent_attn_mean"] = np.asarray(a2s, dtype=np.float32)
+
+        l2p = _as_numpy_2d(spatial_latent_to_patch_attn)  # (M, N_patches) or None
+        n_raw = int(spatial_raw_tokens) if spatial_raw_tokens is not None else (l2p.shape[1] if l2p is not None else 0)
+
+        if l2p is not None and l2p.shape[0] == m:
+            # Compose: patch_attn[n] = sum_m a2s[m] * latent_to_patch[m, n]
+            if l2p.shape[1] != n_raw and n_raw > 0:
+                logger.warning(
+                    f"spatial_latent_to_patch N={l2p.shape[1]} vs spatial_raw_tokens={n_raw}; using attn width."
+                )
+            patch_attn = a2s_n @ l2p  # (N_patches,)
+            npz_payload["spatial_patch_attn"] = np.asarray(patch_attn, dtype=np.float32)
+            grid = _infer_patch_grid(patch_attn.size, (vggt_u8.shape[0], vggt_u8.shape[1]))
+            if grid is not None:
+                ph, pw = grid
+                per_view = ph * pw
+                n_views = max(patch_attn.size // per_view, 1)
+                # Show up to 3 views side-by-side if multi-view packed
+                n_show = min(n_views, 3)
+                fig, axes = plt.subplots(n_show, 3, figsize=(12, 3.6 * n_show), squeeze=False)
+                for v in range(n_show):
+                    chunk = patch_attn[v * per_view : (v + 1) * per_view].reshape(ph, pw)
+                    # For single stitched / first-view image we overlay on full vggt;
+                    # multi-view: still overlay on same canvas (approx) but label view idx.
+                    overlay = _overlay_heatmap_sharp(vggt_u8, chunk)
+                    axes[v, 0].imshow(vggt_u8)
+                    axes[v, 0].set_title("VGGT image" + (f" (view {v})" if n_views > 1 else ""))
+                    axes[v, 0].axis("off")
+                    im1 = axes[v, 1].imshow(chunk, cmap="magma", interpolation="nearest")
+                    axes[v, 1].set_title(
+                        f"Projected patch attn {ph}×{pw}\n"
+                        f"= action→spatial(N={m}) ∘ spatial→patch map"
+                    )
+                    fig.colorbar(im1, ax=axes[v, 1], fraction=0.046)
+                    axes[v, 2].imshow(overlay)
+                    axes[v, 2].set_title("Overlay on VGGT\n(spatial on original image)")
+                    axes[v, 2].axis("off")
+                fig.suptitle(
+                    f"Image · spatial (via spatial→patch map) · step={step_idx} layer={layer_idx}",
+                    fontsize=12,
+                )
+                fig.tight_layout()
+                fig.savefig(
+                    os.path.join(image_dir, f"{prefix}_spatial.png"),
+                    dpi=150,
+                    bbox_inches="tight",
+                )
+                plt.close(fig)
+            else:
+                logger.warning(f"Cannot infer patch grid for N={patch_attn.size}; skip spatial image overlay.")
+        else:
+            # No perceiver map available — fall back to Sa×M matrix note + reference image
+            fig, axes = plt.subplots(1, 2, figsize=(11, 4.0))
+            im0 = axes[0].imshow(spatial_mat, cmap="magma", aspect="auto", interpolation="nearest")
+            axes[0].set_xlabel(f"spatial latent index (N={m})")
+            axes[0].set_ylabel(f"action latent index (Sa={sa})")
+            axes[0].set_title("Action×spatial attention\n(no Perceiver map → cannot project to pixels)")
+            fig.colorbar(im0, ax=axes[0], fraction=0.046)
+            axes[1].imshow(vggt_u8)
+            axes[1].set_title("VGGT image (reference)")
+            axes[1].axis("off")
+            fig.suptitle(f"Spatial · step={step_idx} layer={layer_idx}", fontsize=12)
+            fig.tight_layout()
+            fig.savefig(os.path.join(image_dir, f"{prefix}_spatial.png"), dpi=150, bbox_inches="tight")
+            plt.close(fig)
+
+    np.savez_compressed(os.path.join(numeric_dir, f"{prefix}_action_to_key.npz"), **npz_payload)
+    logger.info(f"Saved MoT attn vis + numeric under {save_dir} ({prefix})")

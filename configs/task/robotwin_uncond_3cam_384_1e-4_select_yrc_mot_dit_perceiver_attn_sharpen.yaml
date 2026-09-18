@@ -1,0 +1,34 @@
+# @package _global_
+
+defaults:
+  - override /data: robotwin_select_yrc
+  - override /model: fastwam_yrc_mot_dit_perceiver_attn_sharpen
+  - _self_
+
+# dataloading
+batch_size: 4
+num_workers: 8
+
+model:
+  mot_checkpoint_mixed_attn: false
+  # Override sharpen / diversity here if needed:
+  # attn_temperature: 0.5
+  # attn_top_k: 32
+  # attn_sharpen_scope: all
+  # loss:
+  #   lambda_spatial_diversity: 0.1
+  #   lambda_spatial_variance: 0.05
+
+# scheduler
+lr_scheduler_type: "cosine"
+learning_rate: 1e-4
+num_epochs: 5
+max_steps: null
+log_every: 10
+save_every: 10000
+eval_every: 100
+
+# training
+gradient_accumulation_steps: 1
+weight_decay: 1e-2
+resume: null

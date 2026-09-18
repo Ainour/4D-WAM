@@ -32,12 +32,23 @@ class SpatialDiT(nn.Module):
         num_heads: int,
         attn_head_dim: int,
         num_layers: int,
+        text_dim: Optional[int] = None,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.ffn_dim = ffn_dim
         self.num_heads = num_heads
         self.attn_head_dim = attn_head_dim
+        self.text_dim = text_dim
+
+        if text_dim is not None:
+            self.text_embedding = nn.Sequential(
+                nn.Linear(text_dim, hidden_dim),
+                nn.GELU(approximate="tanh"),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+        else:
+            self.text_embedding = None
 
         self.t_mod = torch.zeros([6, hidden_dim], dtype=torch.float32)
         self.blocks = nn.ModuleList(
@@ -55,15 +66,52 @@ class SpatialDiT(nn.Module):
         self.freqs = precompute_freqs_cis(attn_head_dim, end=1)
         
 
-    def pre_dit(self, tokens):
-        
-        t_mod = self.t_mod.repeat(tokens.shape[0], 1, 1).to(tokens.device).to(tokens.dtype)
-        freqs = self.freqs.repeat(tokens.shape[1], 1, 1).to(tokens.device).to(tokens.dtype)
-        
-        return {
+    def pre_dit(
+        self,
+        tokens: torch.Tensor,
+        context: Optional[torch.Tensor] = None,
+        context_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, Any]:
+        if tokens.ndim != 3:
+            raise ValueError(f"`tokens` must be 3D [B, S, D], got shape {tuple(tokens.shape)}")
+
+        batch_size = tokens.shape[0]
+        seq_len = tokens.shape[1]
+        t_mod = self.t_mod.repeat(batch_size, 1, 1).to(tokens.device).to(tokens.dtype)
+        freqs = self.freqs.repeat(seq_len, 1, 1).to(tokens.device).to(tokens.dtype)
+
+        out: Dict[str, Any] = {
             "freqs": freqs,
             "t_mod": t_mod,
         }
+        if context is None:
+            return out
+
+        if self.text_embedding is None:
+            raise ValueError("SpatialDiT received `context` but was not constructed with `text_dim`.")
+        if context.ndim != 3:
+            raise ValueError(f"`context` must be 3D [B, L, D], got shape {tuple(context.shape)}")
+        if context.shape[0] != batch_size:
+            raise ValueError(
+                f"Batch mismatch between spatial tokens and text context: {batch_size} vs {context.shape[0]}"
+            )
+        if context_mask is None:
+            context_mask = torch.ones(
+                (batch_size, context.shape[1]), dtype=torch.bool, device=context.device
+            )
+        else:
+            if context_mask.ndim != 2:
+                raise ValueError(f"`context_mask` must be 2D [B, L], got shape {tuple(context_mask.shape)}")
+            if context_mask.shape[0] != batch_size or context_mask.shape[1] != context.shape[1]:
+                raise ValueError(
+                    f"`context_mask` shape must match `context` shape [B, L], got {tuple(context_mask.shape)} vs {tuple(context.shape)}"
+                )
+
+        context_emb = self.text_embedding(context)
+        context_attn_mask = context_mask.unsqueeze(1).expand(-1, seq_len, -1)
+        out["context"] = context_emb
+        out["context_mask"] = context_attn_mask
+        return out
 
 
 

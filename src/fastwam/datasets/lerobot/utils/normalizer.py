@@ -1,4 +1,5 @@
 from typing import Literal, Dict, Annotated, Union, Any, List, Tuple, Optional
+import os
 import torch
 import json
 from collections import defaultdict
@@ -147,9 +148,17 @@ def save_dataset_stats_to_json(dataset_stats: dict, file_path: str):
             return str(obj)
     
     serializable_stats = convert_tensor(dataset_stats)
-    
-    with open(file_path, 'w', encoding='utf-8') as f:
+
+    # Atomic write: avoid other ranks reading a partially-written JSON
+    # (JSONDecodeError like "Expecting ',' delimiter: line N column M").
+    dest = Path(file_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + f".tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(serializable_stats, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, dest)
 
 def load_dataset_stats_from_json(file_path: str, 
                                  try_convert_tensor: bool = True) -> Dict[str, Any]:

@@ -156,7 +156,11 @@ def main(cfg: DictConfig):
     ckpt_path = _resolve_path(str(cfg.ckpt), base=PROJECT_ROOT)
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
-    ckpt_tag = _resolve_ckpt_tag(ckpt_path)
+    ckpt_tag_override = cfg.EVALUATION.get("ckpt_tag", None)
+    if ckpt_tag_override is not None and str(ckpt_tag_override).strip() != "":
+        ckpt_tag = str(ckpt_tag_override).strip()
+    else:
+        ckpt_tag = _resolve_ckpt_tag(ckpt_path)
 
     robotwin_root = _resolve_path(str(cfg.EVALUATION.robotwin_root), base=PROJECT_ROOT)
     if not robotwin_root.exists():
@@ -172,25 +176,17 @@ def main(cfg: DictConfig):
     run_ts = output_dir.name
     if run_ts == "":
         raise ValueError(f"Invalid EVALUATION.output_dir (missing run_ts): {output_dir}")
-    run_output_dir = (
-        PROJECT_ROOT
-        / "evaluate_results"
-        / "robotwin"
-        / ckpt_tag
-        / run_ts
-    )
+    results_root_cfg = cfg.EVALUATION.get("results_root", None)
+    if results_root_cfg is not None and str(results_root_cfg).strip() not in {"", "null", "None"}:
+        results_root = _resolve_path(str(results_root_cfg), base=PROJECT_ROOT)
+    else:
+        results_root = PROJECT_ROOT / "evaluate_results" / "robotwin"
+    run_output_dir = results_root / ckpt_tag / run_ts
     run_output_dir.mkdir(parents=True, exist_ok=True)
     log_file = run_output_dir / (
         f"eval_{str(cfg.EVALUATION.task_name)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
     )
-    robotwin_eval_base = (
-        PROJECT_ROOT
-        / "evaluate_results"
-        / "robotwin"
-        / ckpt_tag
-        / run_ts
-        / str(cfg.EVALUATION.task_name)
-    )
+    robotwin_eval_base = results_root / ckpt_tag / run_ts / str(cfg.EVALUATION.task_name)
 
     sim_cfg_path = (PROJECT_ROOT / "configs" / "sim_robotwin.yaml").resolve()
     sim_task = HydraConfig.get().runtime.choices.get("task")

@@ -1,6 +1,7 @@
 import csv
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -140,7 +141,11 @@ def main(cfg: DictConfig):
     ckpt_path = _resolve_path(str(cfg.ckpt), base=PROJECT_ROOT)
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
-    ckpt_tag = _resolve_ckpt_tag(ckpt_path)
+    ckpt_tag_override = cfg.EVALUATION.get("ckpt_tag", None)
+    if ckpt_tag_override is not None and str(ckpt_tag_override).strip() != "":
+        ckpt_tag = str(ckpt_tag_override).strip()
+    else:
+        ckpt_tag = _resolve_ckpt_tag(ckpt_path)
 
     robotwin_root = _resolve_path(str(cfg.EVALUATION.robotwin_root), base=PROJECT_ROOT)
     if not robotwin_root.exists():
@@ -158,8 +163,18 @@ def main(cfg: DictConfig):
     run_ts = output_dir.name
     if run_ts == "":
         raise ValueError(f"Invalid EVALUATION.output_dir (missing run_ts): {output_dir}")
-    run_output_dir = PROJECT_ROOT / "evaluate_results" / "robotwin" / ckpt_tag / run_ts
+    # Workers always write under the NAS project tree; manager parses there too.
+    local_results_root = PROJECT_ROOT / "evaluate_results" / "robotwin"
+    run_output_dir = local_results_root / ckpt_tag / run_ts
     run_output_dir.mkdir(parents=True, exist_ok=True)
+
+    oss_results_root = None
+    results_root_cfg = cfg.EVALUATION.get("results_root", None)
+    if results_root_cfg is not None and str(results_root_cfg).strip() not in {"", "null", "None"}:
+        candidate = _resolve_path(str(results_root_cfg), base=PROJECT_ROOT)
+        if candidate.resolve() != local_results_root.resolve():
+            oss_results_root = candidate
+            (oss_results_root / ckpt_tag / run_ts).mkdir(parents=True, exist_ok=True)
 
     manager_log = run_output_dir / "manager.log"
     failed_tasks_file = run_output_dir / "failed_tasks.txt"
@@ -257,6 +272,26 @@ def main(cfg: DictConfig):
             task_name = pending_tasks.popleft()
             running_states.append(launch_phase(task_name=task_name, gpu_id=gpu_id, phase="clean"))
 
+    def sync_to_oss(*, task_name: str | None = None) -> None:
+        if oss_results_root is None:
+            return
+        oss_run_dir = oss_results_root / ckpt_tag / run_ts
+        oss_run_dir.mkdir(parents=True, exist_ok=True)
+        if task_name is not None:
+            local_task = run_output_dir / task_name
+            if local_task.exists():
+                shutil.copytree(local_task, oss_run_dir / task_name, dirs_exist_ok=True)
+            for src in run_output_dir.glob(f"eval_*{task_name}*"):
+                shutil.copy2(src, oss_run_dir / src.name)
+            cfg_src = run_output_dir / f"eval_config_{task_name}.yaml"
+            if cfg_src.exists():
+                shutil.copy2(cfg_src, oss_run_dir / cfg_src.name)
+        for name in ("manager.log", "summary.csv", "summary.json", "failed_tasks.txt"):
+            src = run_output_dir / name
+            if src.exists():
+                shutil.copy2(src, oss_run_dir / name)
+        log(f"synced to OSS: {oss_run_dir}" + (f" task={task_name}" if task_name else ""))
+
     def write_outputs() -> None:
         clean_mean = _mean_or_none([task_rates[t]["clean"] for t in tasks])
         random_mean = _mean_or_none([task_rates[t]["random"] for t in tasks])
@@ -299,10 +334,12 @@ def main(cfg: DictConfig):
                     f"{rec['task_name']},{rec['phase']},gpu={rec['gpu_id']},"
                     f"return_code={rec['return_code']},reason={rec['reason']}\n"
                 )
+        sync_to_oss()
 
     log(
         f"manager start tasks={len(tasks)} gpu_ids={gpu_ids} "
         f"max_tasks_per_gpu={max_tasks_per_gpu} output_dir={run_output_dir}"
+        + (f" oss_mirror={oss_results_root / ckpt_tag / run_ts}" if oss_results_root is not None else "")
     )
 
     # Launch initial tasks for each GPU up to capacity.
@@ -370,6 +407,7 @@ def main(cfg: DictConfig):
                 f"done task={state.task_name} phase={state.phase} gpu={gpu_id} "
                 f"success_rate={success_rate:.4f}"
             )
+            sync_to_oss(task_name=state.task_name)
 
             if state.phase == "clean":
                 running_states.append(launch_phase(

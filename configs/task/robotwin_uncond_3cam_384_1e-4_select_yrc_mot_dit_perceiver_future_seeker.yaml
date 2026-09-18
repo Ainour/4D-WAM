@@ -1,0 +1,29 @@
+# @package _global_
+
+defaults:
+  - override /data: robotwin_select_yrc
+  - override /model: fastwam_yrc_mot_dit_perceiver_future_seeker
+  - _self_
+
+# dataloading
+batch_size: 4
+num_workers: 8
+
+model:
+  mot_checkpoint_mixed_attn: false
+  seeker_iters: 2
+  spatial_perceiver_num_latents: 128
+
+# scheduler
+lr_scheduler_type: "cosine"
+learning_rate: 1e-4
+num_epochs: 5
+max_steps: null
+log_every: 10
+save_every: 10000
+eval_every: 100
+
+# training
+gradient_accumulation_steps: 1
+weight_decay: 1e-2
+resume: null

@@ -1,0 +1,42 @@
+# @package _global_
+
+defaults:
+  - override /data: robotwin_select_yrc
+  - override /model: perceiver_vae
+  - _self_
+
+# dataloading — each sample yields first+last VGGT frames (~2 images / sample)
+batch_size: 4
+num_workers: 4
+
+# which frames from vggt_image_is_pad [B,T,...] to reconstruct
+frames_per_sample: first_last  # first | last | first_last | random
+
+# VAE objective
+kl_beta: 1.0e-4
+cosine_weight: 0.5
+
+# scheduler
+lr_scheduler_type: cosine
+learning_rate: 1.0e-4
+num_epochs: 5
+# null => train for num_epochs (steps_per_epoch can be large on windowed video DS).
+# Optionally override: max_steps=50000
+max_steps: null
+log_every: 20
+save_every: 2000
+eval_every: 500
+
+# training
+gradient_accumulation_steps: 1
+weight_decay: 1.0e-2
+mixed_precision: bf16
+seed: 42
+max_grad_norm: 1.0
+resume: null
+
+wandb:
+  enabled: false
+  project: fast-wam
+  name: perceiver_vae
+  mode: offline

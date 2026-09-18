@@ -1,7 +1,7 @@
 #!/bin/bash
 
 export DIFFSYNTH_MODEL_BASE_PATH="/mnt/data/nas/yangrc/project/FastWAM/checkpoints"
-export SAVE_VIDEO_DIR="/mnt/data/nas/yangrc/eval/fastwam/mot_dit_ontTask_1"
+export SAVE_VIDEO_DIR="/mnt/data/nas/yangrc/eval/fastwam/mot_dit_vggt_omega_perceiver"
 
 # TASKS="hanging_mug move_stapler_pad open_microwave place_can_basket turn_switch"
 TASKS="hanging_mug"
@@ -21,13 +21,16 @@ TASKS="hanging_mug"
 # DATASET_STATS=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_entropy_oneTask/2026-05-13_20-35-07/dataset_stats.json
 # CKPT=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_entropy_oneTask/2026-05-13_13-29-29/checkpoints/weights/step_014360.pt
 # DATASET_STATS=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_entropy_oneTask/2026-05-13_13-29-29/dataset_stats.json
-CKPT=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_oneTask/2026-05-13_08-22-35/checkpoints/weights/step_014360.pt
-DATASET_STATS=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_oneTask/2026-05-13_08-22-35/dataset_stats.json
+
+# vggt hanging_mug only vggt_attn mot_dit_vggt_origi uncond_3cam_384_1e-4_select_yrc_mot_dit/vggt_origin/dataset_stats.json  
+# vggt-omega hanging_mug only vggt_attn mot_dit_vggt_omega_oneTask
+CKPT=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_depth_oneTask/2026-07-16_14-57-36/checkpoints/weights/mot_dit_vggt_omega_perceiver_depth.pt
+DATASET_STATS=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_depth_oneTask/2026-07-16_14-57-36/dataset_stats.json
 
 for TASK in $TASKS; do
     echo "Running task: $TASK"
     python experiments/robotwin/run_robotwin_manager_yrc.py \
-        task=robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit \
+        task=robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_depth_oneTask \
         ckpt=$CKPT \
         EVALUATION.task_name=$TASK \
         EVALUATION.dataset_stats_path=$DATASET_STATS \

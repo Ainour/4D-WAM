@@ -9,6 +9,10 @@ CKPT=/mnt/data/nas/yangrc/project/FastWAM/checkpoints/fastwam_release/robotwin_u
 DATASET_STATS=/mnt/data/nas/yangrc/project/FastWAM/checkpoints/fastwam_release/robotwin_uncond_3cam_384_dataset_stats.json
 # CKPT=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select/2026-05-06_10-37-25/checkpoints/weights/step_029505.pt
 # DATASET_STATS=/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select/2026-05-06_10-37-25/dataset_stats.json
+# CKPT=/mnt/data/oss/data/ckpt/fastwam/final_robotwin_uncond_3cam_384_1e-4/2026-07-29_08-54-07/checkpoints/weights/final_fastwam_clean.pt
+# DATASET_STATS=/mnt/data/oss/data/ckpt/fastwam/final_robotwin_uncond_3cam_384_1e-4/2026-07-29_08-54-07/dataset_stats.json
+CKPT=/mnt/data/oss/data/ckpt/fastwam/final_robotwin_uncond_3cam_384_1e-4/2026-08-06_14-36-44/checkpoints/weights/fastwam-select5-clean50.pt
+DATASET_STATS=/mnt/data/oss/data/ckpt/fastwam/final_robotwin_uncond_3cam_384_1e-4/2026-08-06_14-36-44/dataset_stats.json
 
 exec > >(tee -a "$LOG_FILE") 2>&1
 

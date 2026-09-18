@@ -1,6 +1,9 @@
 import sys
 import os
+import shutil
 import subprocess
+import tempfile
+import uuid
 
 sys.path.append("./")
 sys.path.append(f"./policy")
@@ -23,6 +26,13 @@ from generate_episode_instructions import *
 
 current_file_path = os.path.abspath(__file__)
 parent_directory = os.path.dirname(current_file_path)
+
+# ffmpeg needs seek/rewrite to finalize moov; ossfs often breaks that.
+# Always encode on local NAS tmp, then copy to the final eval dir (e.g. OSS).
+# Each encode uses an exclusive mkdtemp dir so concurrent evals cannot collide.
+EVAL_VIDEO_STAGING_ROOT = Path(
+    os.environ.get("ROBOTWIN_EVAL_VIDEO_STAGING", "/mnt/data/nas/yangrc/tmp/robotwin_eval_videos")
+)
 
 
 def class_decorator(task_name):
@@ -89,13 +99,14 @@ def parse_bool(value):
 
 
 def _result_suffix_from_task_config(task_config):
-    if task_config == "demo_clean":
+    if task_config in {"demo_clean", "demo_clean_novideo"}:
         return "clean"
-    if task_config == "demo_randomized":
+    if task_config in {"demo_randomized", "demo_randomized_novideo"}:
         return "random"
     raise ValueError(
         f"Unsupported `task_config` for fixed result naming: {task_config}. "
-        "Expected one of: ['demo_clean', 'demo_randomized']."
+        "Expected one of: ['demo_clean', 'demo_randomized', "
+        "'demo_clean_novideo', 'demo_randomized_novideo']."
     )
 
 
@@ -330,9 +341,22 @@ def eval_policy(task_name,
         TASK_ENV.set_instruction(instruction=instruction)  # set language instruction
 
         current_video_path = None
+        staged_video_dir = None
         if TASK_ENV.eval_video_path is not None:
             episode_idx = TASK_ENV.test_num
-            current_video_path = Path(TASK_ENV.eval_video_path) / f"episode{episode_idx}.mp4"
+            # Exclusive staging dir per encode (safe under concurrent multi-experiment runs).
+            EVAL_VIDEO_STAGING_ROOT.mkdir(parents=True, exist_ok=True)
+            task_slug = "".join(
+                c if c.isalnum() or c in "-_" else "_"
+                for c in str(args.get("task_name", "task"))
+            )[:64]
+            staged_video_dir = Path(
+                tempfile.mkdtemp(
+                    prefix=f"pid{os.getpid()}_{task_slug}_ep{episode_idx}_{uuid.uuid4().hex[:8]}_",
+                    dir=str(EVAL_VIDEO_STAGING_ROOT),
+                )
+            )
+            current_video_path = staged_video_dir / f"episode{episode_idx}.mp4"
             ffmpeg = subprocess.Popen(
                 [
                     "ffmpeg",
@@ -381,17 +405,46 @@ def eval_policy(task_name,
             if current_video_path is None or not current_video_path.exists():
                 raise FileNotFoundError(f"Expected eval video file not found: {current_video_path}")
             is_randomized = "randomized" in str(args["task_config"]).lower()
+            final_video_dir = Path(TASK_ENV.eval_video_path)
+            final_video_dir.mkdir(parents=True, exist_ok=True)
             renamed_video_path = (
-                Path(TASK_ENV.eval_video_path)
+                final_video_dir
                 / f"episode{episode_idx}_randomized-{str(is_randomized).lower()}_success-{str(succ).lower()}.mp4"
             )
-            current_video_path.rename(renamed_video_path)
+            shutil.copy2(current_video_path, renamed_video_path)
+            if staged_video_dir is not None:
+                shutil.rmtree(staged_video_dir, ignore_errors=True)
 
         if succ:
             TASK_ENV.suc += 1
             print("\033[92mSuccess!\033[0m")
         else:
             print("\033[91mFail!\033[0m")
+
+        # Optional early-stop for attention collection quotas (succ/fail).
+        stop_collect = False
+        if hasattr(model, "report_episode_result"):
+            try:
+                stop_collect = bool(model.report_episode_result(bool(succ)))
+            except Exception as e:
+                print(f"[attn-collect] report_episode_result failed: {e}")
+        if stop_collect or (
+            hasattr(model, "attn_collection_complete") and model.attn_collection_complete()
+        ):
+            print(
+                "\033[96m[attn-collect] succ/fail quotas met — stopping eval early.\033[0m"
+            )
+            now_id += 1
+            TASK_ENV.close_env(clear_cache=((succ_seed + 1) % clear_cache_freq == 0))
+            if TASK_ENV.render_freq:
+                TASK_ENV.viewer.close()
+            TASK_ENV.test_num += 1
+            print(
+                f"\033[93m{task_name}\033[0m | \033[94m{args['policy_name']}\033[0m | \033[92m{args['task_config']}\033[0m | \033[91m{args['ckpt_setting']}\033[0m\n"
+                f"Success rate: \033[96m{TASK_ENV.suc}/{TASK_ENV.test_num}\033[0m => \033[95m{round(TASK_ENV.suc/TASK_ENV.test_num*100, 1)}%\033[0m, current seed: \033[90m{now_seed}\033[0m\n"
+            )
+            now_seed += 1
+            break
 
         now_id += 1
         TASK_ENV.close_env(clear_cache=((succ_seed + 1) % clear_cache_freq == 0))

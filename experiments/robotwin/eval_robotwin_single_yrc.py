@@ -30,6 +30,8 @@ Examples:
 """
 
 import os
+import json
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -156,7 +158,11 @@ def main(cfg: DictConfig):
     ckpt_path = _resolve_path(str(cfg.ckpt), base=PROJECT_ROOT)
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
-    ckpt_tag = _resolve_ckpt_tag(ckpt_path)
+    ckpt_tag_override = cfg.EVALUATION.get("ckpt_tag", None)
+    if ckpt_tag_override is not None and str(ckpt_tag_override).strip() != "":
+        ckpt_tag = str(ckpt_tag_override).strip()
+    else:
+        ckpt_tag = _resolve_ckpt_tag(ckpt_path)
 
     robotwin_root = _resolve_path(str(cfg.EVALUATION.robotwin_root), base=PROJECT_ROOT)
     if not robotwin_root.exists():
@@ -172,25 +178,27 @@ def main(cfg: DictConfig):
     run_ts = output_dir.name
     if run_ts == "":
         raise ValueError(f"Invalid EVALUATION.output_dir (missing run_ts): {output_dir}")
-    run_output_dir = (
-        PROJECT_ROOT
-        / "evaluate_results"
-        / "robotwin"
-        / ckpt_tag
-        / run_ts
-    )
+    # Always write eval artifacts to NAS project tree first.
+    local_results_root = PROJECT_ROOT / "evaluate_results" / "robotwin"
+    run_output_dir = local_results_root / ckpt_tag / run_ts
     run_output_dir.mkdir(parents=True, exist_ok=True)
     log_file = run_output_dir / (
         f"eval_{str(cfg.EVALUATION.task_name)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
     )
     robotwin_eval_base = (
-        PROJECT_ROOT
-        / "evaluate_results"
-        / "robotwin"
+        local_results_root
         / ckpt_tag
         / run_ts
         / str(cfg.EVALUATION.task_name)
     )
+    # Optional OSS mirror root (synced after the job finishes).
+    results_root_cfg = cfg.EVALUATION.get("results_root", None)
+    oss_results_root = None
+    if results_root_cfg is not None and str(results_root_cfg).strip() not in {"", "null", "None"}:
+        candidate = _resolve_path(str(results_root_cfg), base=PROJECT_ROOT)
+        if candidate.resolve() != local_results_root.resolve():
+            oss_results_root = candidate
+
 
     sim_cfg_path = (PROJECT_ROOT / "configs" / "sim_robotwin.yaml").resolve()
     sim_task = HydraConfig.get().runtime.choices.get("task")
@@ -208,6 +216,12 @@ def main(cfg: DictConfig):
 
     _append_override(overrides, "sim_cfg_path", str(sim_cfg_path))
     _append_override(overrides, "sim_task", sim_task)
+    # Forward model.* hydra overrides into RoboTwin's independent compose().
+    model_overrides = [
+        ov for ov in HydraConfig.get().overrides.task if ov.lstrip("+~").startswith("model.")
+    ]
+    if model_overrides:
+        _append_override(overrides, "sim_hydra_overrides", json.dumps(model_overrides))
     _append_override(overrides, "eval_output_dir", str(robotwin_eval_base))
     _append_override(overrides, "mixed_precision", cfg.mixed_precision)
     _append_override(overrides, "device", cfg.EVALUATION.device)
@@ -267,6 +281,21 @@ def main(cfg: DictConfig):
         config=cfg,
         f=str(run_output_dir / f"eval_config_{str(cfg.EVALUATION.task_name)}.yaml"),
     )
+
+    if oss_results_root is not None:
+        oss_run_dir = oss_results_root / ckpt_tag / run_ts
+        oss_task_dir = oss_run_dir / str(cfg.EVALUATION.task_name)
+        oss_run_dir.mkdir(parents=True, exist_ok=True)
+        if robotwin_eval_base.exists():
+            shutil.copytree(robotwin_eval_base, oss_task_dir, dirs_exist_ok=True)
+        # Mirror logs / eval_config next to the task dir.
+        for src in run_output_dir.glob(f"eval_*{cfg.EVALUATION.task_name}*"):
+            shutil.copy2(src, oss_run_dir / src.name)
+        cfg_src = run_output_dir / f"eval_config_{str(cfg.EVALUATION.task_name)}.yaml"
+        if cfg_src.exists():
+            shutil.copy2(cfg_src, oss_run_dir / cfg_src.name)
+        print(f"Synced eval outputs to OSS: {oss_task_dir}")
+
 
 
 if __name__ == "__main__":

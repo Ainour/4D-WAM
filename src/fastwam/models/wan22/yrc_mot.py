@@ -55,6 +55,28 @@ class MoT(nn.Module):
             expert = self.mixtures[name]
             logger.info(f"  Expert '{name}': num_params={sum(p.numel() for p in expert.parameters()) / 1e9:.2f} B")
 
+    def set_vis_cache_meta(self, video_seq_len: int, spatial_seq_len: int = 0) -> None:
+        """Tell recorder how the cached K/V prefix splits into video vs spatial."""
+        self._vis_cache_meta = {
+            "video": int(video_seq_len),
+            "spatial": int(spatial_seq_len),
+        }
+
+    def enable_record(self, layers=None) -> None:
+        """No-op on base MoT; real recording lives in attn-vis MoT variants."""
+        self._record_enabled = False
+        self._record_layers = None
+        self._attn_weights_buffer = []
+
+    def disable_record(self) -> None:
+        self._record_enabled = False
+        self._record_layers = None
+
+    def get_and_reset_attention_weights(self):
+        weights = getattr(self, "_attn_weights_buffer", [])
+        self._attn_weights_buffer = []
+        return weights
+
     @staticmethod
     def _split_modulation(block, t_mod: torch.Tensor):
         has_seq = len(t_mod.shape) == 4

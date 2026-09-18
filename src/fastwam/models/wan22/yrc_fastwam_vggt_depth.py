@@ -11,7 +11,7 @@ from .action_dit import ActionDiT
 from .helpers.loader import load_wan22_ti2v_5b_components
 from .schedulers.scheduler_continuous import WanContinuousFlowMatchScheduler
 
-from vggt.models.vggt import VGGT
+from .yrc_vggt_loader import load_vggt, resolve_vggt_type
 from .yrc_vggt_tools import CrossAttention
 from ...datasets.dataset_utils import  Normalize
 
@@ -24,13 +24,13 @@ logger = get_logger(__name__)
 
 
 class FastWAM(torch.nn.Module):
-    """MoT world model with video/action experts."""
+    """MoT world model with video/depth/action experts (VGGT / VGGT-Omega)."""
 
     def __init__(
         self,
         video_expert,
         action_expert: ActionDiT,
-        vggt: VGGT,
+        vggt: nn.Module,
         mot: MoT,
         vae,
         text_encoder=None,
@@ -47,11 +47,13 @@ class FastWAM(torch.nn.Module):
         action_num_train_timesteps: int = 1000,
         loss_lambda_video: float = 1.0,
         loss_lambda_action: float = 1.0,
+        vggt_type: str = "vggt",
     ):
         super().__init__()
         self.video_expert = video_expert
         self.action_expert = action_expert
         self.vggt = vggt
+        self.vggt_type = vggt_type
         self.mot = mot
         # Keep trainer compatibility: optimizer and freeze logic use `model.dit`.
         self.dit = self.mot
@@ -126,6 +128,7 @@ class FastWAM(torch.nn.Module):
         loss_lambda_video: float = 1.0,
         loss_lambda_action: float = 1.0,
         vggt_pretrained_path: str | None = None,
+        vggt_type: str = "auto",
     ):
         if video_dit_config is None:
             raise ValueError("`video_dit_config` is required for FastWAM.from_wan22_pretrained().")
@@ -152,9 +155,13 @@ class FastWAM(torch.nn.Module):
             device=device,
             torch_dtype=torch_dtype,
         )
-        vggt = VGGT.from_pretrained(vggt_pretrained_path)
-        for name, param in vggt.named_parameters():
-            param.requires_grad = False
+        resolved_vggt_type = resolve_vggt_type(vggt_pretrained_path, vggt_type=vggt_type)
+        vggt = load_vggt(vggt_pretrained_path, vggt_type=resolved_vggt_type)
+        # Omega dense_head LayerNorm is unstable under bf16 autocast; keep fp32 there.
+        if resolved_vggt_type == "vggt_omega":
+            vggt.to(device=device, dtype=torch.float32)
+        else:
+            vggt.to(device=device)
 
         if int(action_expert.num_heads) != int(video_expert.num_heads):
             raise ValueError("ActionDiT `num_heads` must match video expert for MoT mixed attention.")
@@ -188,6 +195,7 @@ class FastWAM(torch.nn.Module):
             action_num_train_timesteps=action_num_train_timesteps,
             loss_lambda_video=loss_lambda_video,
             loss_lambda_action=loss_lambda_action,
+            vggt_type=resolved_vggt_type,
         )
         model.model_paths = {
             "video_dit": components.dit_path,
@@ -206,7 +214,47 @@ class FastWAM(torch.nn.Module):
         if self.text_encoder is not None:
             self.text_encoder.to(*args, **kwargs)
         self.vae.to(*args, **kwargs)
+        # Preserve fp32 for VGGT-Omega dense_head regardless of model torch_dtype.
+        if getattr(self, "vggt_type", None) == "vggt_omega":
+            self.vggt.to(device=self.device, dtype=torch.float32)
+        else:
+            self.vggt.to(device=self.device)
         return self
+
+    def _run_vggt_aggregator(self, vggt_images: torch.Tensor):
+        """Run VGGT aggregator; force fp32 for Omega dense_head compatibility."""
+        device_type = self.device.type if isinstance(self.device, torch.device) else "cuda"
+        if getattr(self, "vggt_type", None) == "vggt_omega":
+            with torch.autocast(device_type=device_type, enabled=False):
+                return self.vggt.aggregator(vggt_images.float())
+        return self.vggt.aggregator(vggt_images)
+
+    def _predict_vggt_depth(
+        self,
+        vggt_images: torch.Tensor,
+        aggregated_tokens_list,
+        ps_idx: int,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Backend-specific depth head. Returns (depth [B,T,H,W,1], conf or None)."""
+        images = vggt_images.float()
+        tokens_f32 = [
+            t.float() if isinstance(t, torch.Tensor) else t for t in aggregated_tokens_list
+        ]
+        device_type = self.device.type if isinstance(self.device, torch.device) else "cuda"
+        with torch.autocast(device_type=device_type, enabled=False):
+            if hasattr(self.vggt, "dense_head"):
+                depth, depth_conf = self.vggt.dense_head(
+                    tokens_f32,
+                    images=images,
+                    patch_token_start=ps_idx,
+                )
+            elif hasattr(self.vggt, "depth_head"):
+                depth, depth_conf = self.vggt.depth_head(tokens_f32, images, ps_idx)
+            else:
+                raise AttributeError(
+                    f"VGGT backend `{type(self.vggt).__name__}` has neither `dense_head` nor `depth_head`."
+                )
+        return depth, depth_conf
 
     @staticmethod
     def _check_resize_height_width(height, width, num_frames):
@@ -568,8 +616,9 @@ class FastWAM(torch.nn.Module):
         action_tokens = action_pre["tokens"]
 
         # =====================vggt
-        aggregated_tokens_list, ps_idx = self.vggt.aggregator(sample["vggt_image_is_pad"])
-        depth, depth_conf  = self.vggt.depth_head(aggregated_tokens_list, sample["vggt_image_is_pad"], ps_idx)
+        vggt_images = sample["vggt_image_is_pad"]
+        aggregated_tokens_list, ps_idx = self._run_vggt_aggregator(vggt_images)
+        depth, depth_conf = self._predict_vggt_depth(vggt_images, aggregated_tokens_list, ps_idx)
         depth = self.normalize_depth(depth.float())
         depth = depth.permute(0, 4, 1, 2, 3)
         depth = self.normalize_transform(depth).to(torch.bfloat16)
@@ -1044,8 +1093,9 @@ class FastWAM(torch.nn.Module):
             dtype=torch.float32,
         ).to(device=self.device, dtype=self.torch_dtype)
 
-        aggregated_tokens_list, ps_idx = self.vggt.aggregator(vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0))
-        depth, depth_conf  = self.vggt.depth_head(aggregated_tokens_list, vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0), ps_idx)
+        vggt_first = vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0)
+        aggregated_tokens_list, ps_idx = self._run_vggt_aggregator(vggt_first)
+        depth, depth_conf = self._predict_vggt_depth(vggt_first, aggregated_tokens_list, ps_idx)
         depth = self.normalize_depth(depth.float())
         depth = depth.permute(0, 4, 1, 2, 3)
         depth = self.normalize_transform(depth).to(torch.bfloat16)
@@ -1274,8 +1324,9 @@ class FastWAM(torch.nn.Module):
             dtype=torch.float32,
         ).to(device=self.device, dtype=self.torch_dtype)
 
-        aggregated_tokens_list, ps_idx = self.vggt.aggregator(vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0))
-        depth, depth_conf  = self.vggt.depth_head(aggregated_tokens_list, vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0), ps_idx)
+        vggt_first = vggt_image_is_pad[0].unsqueeze(0).unsqueeze(0)
+        aggregated_tokens_list, ps_idx = self._run_vggt_aggregator(vggt_first)
+        depth, depth_conf = self._predict_vggt_depth(vggt_first, aggregated_tokens_list, ps_idx)
         depth = self.normalize_depth(depth.float())
         depth = depth.permute(0, 4, 1, 2, 3)
         depth = self.normalize_transform(depth).to(torch.bfloat16)

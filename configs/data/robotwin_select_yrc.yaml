@@ -42,6 +42,7 @@ train:
     num_output_cameras: 3
     action_output_dim: 14
     proprio_output_dim: 14
+    emit_delta_action: true
 
     # action & state normalization
     action_state_transforms: null
@@ -109,6 +110,7 @@ val:
     num_output_cameras: 3
     action_output_dim: 14
     proprio_output_dim: 14
+    emit_delta_action: true
 
     # action & state normalization
     action_state_transforms: null

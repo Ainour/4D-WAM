@@ -103,12 +103,21 @@ def _compose_sim_cfg(
     sim_cfg_path: Optional[str],
     sim_cfg_name: Optional[str],
     sim_task: Optional[str],
+    sim_hydra_overrides: Optional[Any] = None,
 ) -> DictConfig:
     config_name = _resolve_sim_cfg_name(sim_cfg_path=sim_cfg_path, sim_cfg_name=sim_cfg_name)
     configs_root = (PROJECT_ROOT / "configs").resolve()
-    overrides = []
+    overrides: list[str] = []
     if not _is_none_like(sim_task):
         overrides.append(f"task={str(sim_task)}")
+
+    extra = sim_hydra_overrides
+    if isinstance(extra, str) and extra.strip():
+        import json
+
+        extra = json.loads(extra)
+    if isinstance(extra, (list, tuple)):
+        overrides.extend(str(x) for x in extra if str(x).strip())
 
     if GlobalHydra.instance().is_initialized():
         GlobalHydra.instance().clear()
@@ -271,9 +280,11 @@ class WorldActionRobotWinPolicy:
             "seed": self.seed,
             "rand_device": self.rand_device,
             "tiled": self.tiled,
-            "vggt_image_is_pad": processed_vggt_images, 
         }
-        if "num_video_frames" in inspect.signature(self.model.infer_joint).parameters:
+        infer_sig = inspect.signature(self.model.infer_joint).parameters
+        if "vggt_image_is_pad" in infer_sig:
+            infer_kwargs["vggt_image_is_pad"] = processed_vggt_images
+        if "num_video_frames" in infer_sig:
             infer_kwargs["num_video_frames"] = int(self._num_video_frames)
         infer_t0 = time.perf_counter() if self.timing_enabled else 0.0
         with torch.no_grad():
@@ -390,6 +401,7 @@ def get_model(usr_args: Dict[str, Any]):
         sim_cfg_path=sim_cfg_path,
         sim_cfg_name=sim_cfg_name,
         sim_task=sim_task,
+        sim_hydra_overrides=usr_args.get("sim_hydra_overrides"),
     )
 
     checkpoint_path = usr_args.get("ckpt_setting")

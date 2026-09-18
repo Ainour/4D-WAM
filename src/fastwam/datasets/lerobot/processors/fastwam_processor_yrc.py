@@ -9,6 +9,7 @@ from ..utils.normalizer import LinearNormalizer, NormMode
 from fastwam.utils.pytorch_utils import dict_apply
 from fastwam.utils.logging_config import get_logger
 from .base_processor import BaseProcessor
+from ..transforms.relative_action import compute_joint_delta_action
 
 from torchvision import transforms as TF
 from PIL import Image
@@ -45,6 +46,7 @@ class FastWAMProcessor(BaseProcessor):
 
         tokenizer: Optional[Any] = None,
         delta_action_dim_mask: Optional[Dict[str, List[bool]]] = None,
+        emit_delta_action: bool = False,
     ):
         self.shape_meta = shape_meta
         self.num_obs_steps = num_obs_steps
@@ -71,6 +73,7 @@ class FastWAMProcessor(BaseProcessor):
         self._normalizer = None
 
         self.tokenizer = tokenizer
+        self.emit_delta_action = emit_delta_action
         if delta_action_dim_mask is None:
             self.delta_action_dim_mask = None
         else:
@@ -273,7 +276,17 @@ class FastWAMProcessor(BaseProcessor):
                     pad_delta_mask = cur_action_is_pad.unsqueeze(1) & cur_dim_mask.unsqueeze(0)
                     cur_action[pad_delta_mask] = 0.0
         data = self.action_state_transform(data)
+
+        delta_action_by_key = None
+        if self.emit_delta_action and "action" in data:
+            delta_action_by_key = self._compute_delta_action_by_key(data)
+
         data = self.normalizer.forward(data)
+
+        if delta_action_by_key is not None:
+            for key, norm in self.normalizer.normalizers["action"].items():
+                delta_action_by_key[key] = norm.forward(delta_action_by_key[key])
+
         data = self.action_state_merger.forward(data)
 
         if "action" in data:
@@ -281,6 +294,9 @@ class FastWAMProcessor(BaseProcessor):
             sample["action_is_pad"] = data["action_is_pad"] # [action_horizon,]
             sample["action_dim_is_pad"] = data["action_dim_is_pad"] # [action_dim,]
             assert sample["action"].shape[-1] == self.action_output_dim
+            if delta_action_by_key is not None:
+                sample["delta_action"] = self._build_delta_action_tensor(delta_action_by_key)
+                assert sample["delta_action"].shape == sample["action"].shape
             # sample["action"][sample["action_is_pad"], :-1] = 0.0 # NOTE: we assume use delta_eef_pose + gripper， so pad action is 0
 
         
@@ -295,6 +311,18 @@ class FastWAMProcessor(BaseProcessor):
         # sample = self.tokenizer(sample)
         
         return sample
+
+    def _build_delta_action_tensor(self, delta_action_by_key: Dict[str, torch.Tensor]) -> torch.Tensor:
+        merged = self.action_state_merger._concat(delta_action_by_key, self.action_state_merger.action_meta)
+        merged, _ = self.action_state_merger._pad(merged, self.action_output_dim)
+        return merged
+
+    def _compute_delta_action_by_key(self, data: Dict[str, Any]) -> Dict[str, torch.Tensor]:
+        delta_action = {}
+        for meta in self.shape_meta["action"]:
+            key = meta["key"]
+            delta_action[key] = compute_joint_delta_action(data["action"][key], data["state"][key])
+        return delta_action
 
     def postprocess(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """

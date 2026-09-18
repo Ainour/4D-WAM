@@ -12,7 +12,8 @@ from .helpers.loader import load_wan22_ti2v_5b_components
 from .mot import MoT
 from .schedulers.scheduler_continuous import WanContinuousFlowMatchScheduler
 
-from vggt.models.vggt import VGGT
+# from vggt.models.vggt import VGGT
+from vggt_omega.models.vggt_omega import VGGTOmega as VGGT
 from .yrc_vggt_tools import CrossAttention
 
 logger = get_logger(__name__)

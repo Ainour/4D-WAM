@@ -1,0 +1,84 @@
+_target_: fastwam.runtime.create_yrc_fastwam_vggt_mot_dit_perceiver_attn_sharpen
+model_id: Wan-AI/Wan2.2-TI2V-5B
+tokenizer_model_id: Wan-AI/Wan2.1-T2V-1.3B
+tokenizer_max_len: 128
+load_text_encoder: false
+proprio_dim: ${data.train.processor.proprio_output_dim}
+redirect_common_files: true
+mot_checkpoint_mixed_attn: true
+action_dit_pretrained_path: checkpoints/ActionDiT_linear_interp_Wan22_alphascale_1024hdim.pt
+skip_dit_load_from_pretrain: false
+vggt_pretrained_path: "/mnt/data/oss/data/model/vggt-omega/vggt_omega_1b_512.pt"
+vggt_type: auto
+
+# Softmax sharpening (train + infer for this variant only)
+attn_temperature: 0.5   # <1 sharpens; 1.0 = identity
+attn_top_k: 0            # 0 = off; e.g. 32 keeps top-32 keys per query
+attn_sharpen_scope: all  # mot | perceiver | all
+
+video_dit_config:
+  has_image_input: false
+  patch_size: [1, 2, 2]
+  in_dim: 48
+  hidden_dim: 3072
+  ffn_dim: 14336
+  freq_dim: 256
+  text_dim: 4096
+  out_dim: 48
+  num_heads: 24
+  attn_head_dim: 128
+  num_layers: 30
+  eps: 1.0e-06
+  seperated_timestep: true
+  require_clip_embedding: false
+  require_vae_embedding: false
+  fuse_vae_embedding_in_latents: true
+  use_gradient_checkpointing: ${model.mot_checkpoint_mixed_attn}
+  video_attention_mask_mode: "first_frame_causal"
+  action_conditioned: false
+  action_dim: ${data.train.processor.action_output_dim}
+  action_group_causal_mask_mode: "group_diagonal"
+
+action_dit_config:
+  action_dim: ${data.train.processor.action_output_dim}
+  hidden_dim: 1024
+  ffn_dim: 4096
+  num_heads: 24
+  attn_head_dim: 128
+  num_layers: 30
+  text_dim: 4096
+  freq_dim: 256
+  eps: 1.0e-06
+  use_gradient_checkpointing: ${model.mot_checkpoint_mixed_attn}
+
+spatial_dit_config:
+  hidden_dim: 2048
+  ffn_dim: 8192
+  num_heads: 24
+  attn_head_dim: 128
+  num_layers: 30
+  eps: 1.0e-06
+
+spatial_perceiver_num_latents: 64
+spatial_perceiver_depth: 6
+spatial_perceiver_heads: 8
+spatial_perceiver_dim_head: 64
+
+video_scheduler:
+  train_shift: 5.0
+  infer_shift: 5.0
+  num_train_timesteps: 1000
+
+action_scheduler:
+  train_shift: 5.0
+  infer_shift: 5.0
+  num_train_timesteps: 1000
+
+loss:
+  lambda_video: 1.0
+  lambda_action: 1.0
+  # Off-diag cosine of compressed spatial latents (minimize → more diverse)
+  lambda_spatial_diversity: 0.1
+  # VICReg-style std hinge across tokens (0 = off)
+  lambda_spatial_variance: 0.05
+  spatial_variance_target: 1.0

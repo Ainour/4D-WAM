@@ -81,6 +81,28 @@ class RelativePoseTransform:
         return base_pose_matrix @ pose_matrix
     
 
+def compute_joint_delta_action(
+    action: torch.Tensor,
+    state: torch.Tensor,
+) -> torch.Tensor:
+    """Delta joint action relative to the first observation state.
+
+    Must be computed in raw space before separate action/state normalization.
+    Supports action/state shaped [T, D] or [B, T, D].
+    """
+    if action.shape[-1] != state.shape[-1]:
+        raise ValueError(
+            f"Action/state dim mismatch: action D={action.shape[-1]}, state D={state.shape[-1]}"
+        )
+    if state.ndim == 2:
+        base = state[:1]
+    elif state.ndim == 3:
+        base = state[:, :1, :]
+    else:
+        raise ValueError(f"Unsupported state shape {tuple(state.shape)}")
+    return action - base
+
+
 class RelativeJointTransform:
     def __init__(self, keys: List[str]):
         self.keys = keys
@@ -92,13 +114,17 @@ class RelativeJointTransform:
         
         for k in self.keys:
             # NOTE: fixed to the first frame
-            batch["action"][k] = batch["action"][k] - batch["state"][k][..., :1, :]
+            batch["action"][k] = compute_joint_delta_action(batch["action"][k], batch["state"][k])
 
         return batch
 
     def backward(self, batch: Dict):
         for k in self.keys:
-            # NOTE: fixed to the first frame
-            batch["action"][k] = batch["action"][k] + batch["state"][k][..., :1, :]
+            state = batch["state"][k]
+            if state.ndim == 2:
+                base = state[:1]
+            else:
+                base = state[:, :1, :]
+            batch["action"][k] = batch["action"][k] + base
         
         return batch

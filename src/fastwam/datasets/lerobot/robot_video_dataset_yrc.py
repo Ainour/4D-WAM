@@ -240,6 +240,8 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             "action_is_pad": sample["action_is_pad"],
             "proprio_is_pad": sample["proprio_is_pad"],
         }
+        if "delta_action" in sample:
+            data["delta_action"] = sample["delta_action"]
         return data
 
     def _get_cached_text_context(self, prompt: str):

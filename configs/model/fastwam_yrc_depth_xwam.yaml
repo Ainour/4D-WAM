@@ -8,7 +8,11 @@ redirect_common_files: true
 mot_checkpoint_mixed_attn: true
 action_dit_pretrained_path: checkpoints/ActionDiT_linear_interp_Wan22_alphascale_1024hdim.pt
 skip_dit_load_from_pretrain: false
+# auto | vggt | vggt_omega
+# auto: directory / HF checkpoint -> vggt; .pt/.pth or path containing vggt-omega -> vggt_omega
+vggt_type: auto
 vggt_pretrained_path: "/mnt/data/oss/data/model/vggt"
+# vggt_pretrained_path: "/mnt/data/oss/data/model/vggt-omega/vggt_omega_1b_512.pt"
 
 video_dit_config:
   has_image_input: false

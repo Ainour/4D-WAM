@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Sequence, Set
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from einops import rearrange
 
 from .wan_video_dit import flash_attention, modulate, rope_apply
 from fastwam.utils.logging_config import get_logger
@@ -49,11 +51,30 @@ class MoT(nn.Module):
                     "All experts must have same attn_head_dim; "
                     f"got {self.attn_head_dim} and {expert.attn_head_dim}"
                 )
-        
+
+        # Optional attention-weight recording (eval visualization).
+        self._record_enabled = False
+        self._record_layers: Optional[Set[int]] = None
+        self._attn_weights_buffer: List[dict] = []
+
         logger.info(f"Initialized MoT with experts: {self.expert_order}, num_layers={self.num_layers}")
         for name in self.expert_order:
             expert = self.mixtures[name]
             logger.info(f"  Expert '{name}': num_params={sum(p.numel() for p in expert.parameters()) / 1e9:.2f} B")
+
+    def enable_record(self, layers: Optional[Sequence[int]] = None) -> None:
+        self._record_enabled = True
+        self._record_layers = None if layers is None else {int(x) for x in layers}
+        self._attn_weights_buffer = []
+
+    def disable_record(self) -> None:
+        self._record_enabled = False
+        self._record_layers = None
+
+    def get_and_reset_attention_weights(self) -> List[dict]:
+        weights = self._attn_weights_buffer
+        self._attn_weights_buffer = []
+        return weights
 
     @staticmethod
     def _split_modulation(block, t_mod: torch.Tensor):
@@ -80,11 +101,59 @@ class MoT(nn.Module):
         k_cat: torch.Tensor,
         v_cat: torch.Tensor,
         attention_mask: torch.Tensor,
+        layer_idx: int = 0,
+        expert_order: Optional[List[str]] = None,
+        seq_lens: Optional[List[int]] = None,
+        query_mode: str = "joint",
+        key_expert_order: Optional[List[str]] = None,
+        key_seq_lens: Optional[List[int]] = None,
     ) -> torch.Tensor:
         attn_mask = attention_mask.to(device=q_cat.device)
+        should_record = (
+            self._record_enabled
+            and (not self.training)
+            and (self._record_layers is None or int(layer_idx) in self._record_layers)
+        )
 
         def _forward(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-            return flash_attention(q=q, k=k, v=v, num_heads=self.num_heads, ctx_mask=attn_mask)
+            if not should_record:
+                return flash_attention(q=q, k=k, v=v, num_heads=self.num_heads, ctx_mask=attn_mask)
+
+            q_h = rearrange(q, "b s (n d) -> b n s d", n=self.num_heads)
+            k_h = rearrange(k, "b s (n d) -> b n s d", n=self.num_heads)
+            v_h = rearrange(v, "b s (n d) -> b n s d", n=self.num_heads)
+
+            out = F.scaled_dot_product_attention(
+                q_h, k_h, v_h, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
+            )
+
+            scale = q_h.shape[-1] ** -0.5
+            attn_scores = torch.einsum("bhqd,bhkd->bhqk", q_h, k_h) * scale
+            if attn_mask is not None:
+                mask = attn_mask
+                while mask.ndim < 4:
+                    mask = mask.unsqueeze(0)
+                attn_scores = attn_scores.masked_fill(~mask.bool(), float("-inf"))
+            attn_weights = F.softmax(attn_scores, dim=-1)
+            attn_weights_avg = attn_weights.mean(dim=1)
+
+            self._attn_weights_buffer.append(
+                {
+                    "attn_weights": attn_weights.detach(),
+                    "attn_weights_avg": attn_weights_avg.detach(),
+                    "layer_idx": int(layer_idx),
+                    "expert_order": list(expert_order) if expert_order is not None else list(self.expert_order),
+                    "seq_lens": list(seq_lens) if seq_lens is not None else None,
+                    "query_mode": query_mode,
+                    "key_expert_order": list(key_expert_order)
+                    if key_expert_order is not None
+                    else (list(expert_order) if expert_order is not None else list(self.expert_order)),
+                    "key_seq_lens": list(key_seq_lens)
+                    if key_seq_lens is not None
+                    else (list(seq_lens) if seq_lens is not None else None),
+                }
+            )
+            return rearrange(out, "b n s d -> b s (n d)", n=self.num_heads)
 
         if self.mot_checkpoint_mixed_attn and self.training:
             return torch.utils.checkpoint.checkpoint(
@@ -430,6 +499,12 @@ class MoT(nn.Module):
                 k_cat=k_cat,
                 v_cat=v_cat,
                 attention_mask=action_attention_mask,
+                layer_idx=layer_idx,
+                expert_order=["action"],
+                seq_lens=[action_seq_len],
+                query_mode="action_only",
+                key_expert_order=["video", "action"],
+                key_seq_lens=[int(video_seq_len), action_seq_len],
             )
             x = self._apply_post_with_optional_checkpoint(
                 block=block,

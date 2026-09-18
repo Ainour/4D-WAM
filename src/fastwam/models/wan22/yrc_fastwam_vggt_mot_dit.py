@@ -1,4 +1,5 @@
 from typing import Any, Optional, Sequence, Union
+import os
 
 import torch
 import torch.nn as nn
@@ -13,7 +14,7 @@ from .yrc_mot import MoT
 from .schedulers.scheduler_continuous import WanContinuousFlowMatchScheduler
 
 from .yrc_spatial_dit import SpatialDiT
-from vggt.models.vggt import VGGT
+from .yrc_vggt_loader import load_vggt
 from .yrc_vggt_tools import CrossAttention, EncoderDown, DecoderDown
 
 logger = get_logger(__name__)
@@ -29,7 +30,7 @@ class FastWAM(torch.nn.Module):
         spatial_expert: SpatialDiT,
         spatial_encoder: EncoderDown,
         spatial_decoder: DecoderDown, 
-        vggt: VGGT,
+        vggt: nn.Module,
         mot: MoT,
         vae,
         text_encoder=None,
@@ -125,6 +126,7 @@ class FastWAM(torch.nn.Module):
         loss_lambda_video: float = 1.0,
         loss_lambda_action: float = 1.0,
         vggt_pretrained_path: str | None = None,
+        vggt_type: str = "auto",
     ):
         if video_dit_config is None:
             raise ValueError("`video_dit_config` is required for FastWAM.from_wan22_pretrained().")
@@ -160,9 +162,7 @@ class FastWAM(torch.nn.Module):
             attn_head_dim=spatial_dit_config['attn_head_dim'],
             num_layers=spatial_dit_config['num_layers'],
         ).to(device=device, dtype=torch_dtype)
-        vggt = VGGT.from_pretrained(vggt_pretrained_path)
-        for name, param in vggt.named_parameters():
-            param.requires_grad = False
+        vggt = load_vggt(vggt_pretrained_path, vggt_type=vggt_type)
         
         spatial_encoder = EncoderDown()
         spatial_decoder = DecoderDown()
@@ -473,7 +473,7 @@ class FastWAM(torch.nn.Module):
         mask[video_seq_len + spatial_seq_len:, video_seq_len + spatial_seq_len:] = True
         # action -> first-frame video only
         first_frame_tokens = min(video_tokens_per_frame, video_seq_len)
-        # mask[video_seq_len + spatial_seq_len:, :first_frame_tokens] = True
+        mask[video_seq_len + spatial_seq_len:, :first_frame_tokens] = True
         # action -> spatial
         mask[video_seq_len + spatial_seq_len:, video_seq_len: video_seq_len + spatial_seq_len] = True
         return mask
@@ -678,10 +678,10 @@ class FastWAM(torch.nn.Module):
         loss_action = (action_loss_per_sample * action_weight).mean()
         timings['loss_computation'] = time.time() - t_start
 
-        # loss_total = self.loss_lambda_video * loss_video + self.loss_lambda_action * loss_action + loss_spatial
-        loss_total = self.loss_lambda_action * loss_action + loss_spatial
+        loss_total = self.loss_lambda_video * loss_video + self.loss_lambda_action * loss_action + loss_spatial
+        # loss_total = self.loss_lambda_action * loss_action + loss_spatial
         loss_dict = {
-            # "loss_video": self.loss_lambda_video * float(loss_video.detach().item()),
+            "loss_video": self.loss_lambda_video * float(loss_video.detach().item()),
             "loss_action": self.loss_lambda_action * float(loss_action.detach().item()),
             "loss_spatial": float(loss_spatial.detach().item()),
         }
@@ -880,7 +880,14 @@ class FastWAM(torch.nn.Module):
         tiled: bool = False,
         test_action_with_infer_action: bool = False, # NOTE: yrc change
         vggt_image_is_pad: Optional[torch.Tensor] = None,
+        # ---- optional attention visualization (also via FASTWAM_ATTN_VIS_DIR) ----
+        vis_dir: Optional[str] = None,
+        vis_steps: Optional[list[int]] = None,
+        vis_layers: Optional[list[int]] = None,
+        vis_tag: str = "",
     ) -> dict[str, Any]:
+        from .yrc_mot_attn_vis import resolve_attn_vis_config, save_action_attention_visualizations
+
         self.eval()
         if test_action_with_infer_action:
             if seed is None:
@@ -897,6 +904,8 @@ class FastWAM(torch.nn.Module):
                 rand_device=rand_device,
                 tiled=tiled,
                 proprio=proprio.clone() if proprio is not None else None,
+                vggt_image_is_pad=vggt_image_is_pad.clone() if vggt_image_is_pad is not None else None,
+                vis_dir=None,  # avoid double-dump; joint path records below
             )["action"]
         
         if input_image.ndim == 3:
@@ -1002,14 +1011,52 @@ class FastWAM(torch.nn.Module):
             dtype=latents_action.dtype,
             shift_override=sigma_shift,
         )
-        for step_t_video, step_delta_video, step_t_action, step_delta_action in zip(
-            infer_timesteps_video,
-            infer_deltas_video,
-            infer_timesteps_action,
-            infer_deltas_action,
+
+        vis_cfg = resolve_attn_vis_config(
+            vis_dir=vis_dir,
+            vis_steps=vis_steps,
+            vis_layers=vis_layers,
+            num_inference_steps=num_inference_steps,
+            num_layers=self.mot.num_layers,
+        )
+        # Meta for image-level overlays (first-frame Wan grid + VGGT view).
+        video_grid_hw = None
+        video_tpf = None
+        vggt_vis = None
+        if vis_cfg is not None:
+            t0 = torch.zeros((first_frame_latents.shape[0],), dtype=first_frame_latents.dtype, device=self.device)
+            meta_pre = self.video_expert.pre_dit(
+                x=first_frame_latents,
+                timestep=t0,
+                context=context,
+                context_mask=context_mask,
+                action=None,
+                fuse_vae_embedding_in_latents=fuse_flag,
+            )
+            g = meta_pre["meta"]["grid_size"]
+            video_grid_hw = (int(g[1]), int(g[2]))
+            video_tpf = int(meta_pre["meta"]["tokens_per_frame"])
+            if vggt_image_is_pad is not None:
+                vggt_vis = vggt_image_is_pad
+                while vggt_vis.ndim > 3:
+                    vggt_vis = vggt_vis[0]
+
+        for step_idx, (step_t_video, step_delta_video, step_t_action, step_delta_action) in enumerate(
+            zip(
+                infer_timesteps_video,
+                infer_deltas_video,
+                infer_timesteps_action,
+                infer_deltas_action,
+            )
         ):
             timestep_video = step_t_video.unsqueeze(0).to(dtype=latents_video.dtype, device=self.device)
             timestep_action = step_t_action.unsqueeze(0).to(dtype=latents_action.dtype, device=self.device)
+
+            record_this = vis_cfg is not None and step_idx in vis_cfg["vis_steps"]
+            if record_this:
+                self.mot.enable_record(layers=vis_cfg["vis_layers"])
+            else:
+                self.mot.disable_record()
 
             pred_video_posi, pred_action_posi = self._predict_joint_noise(
                 latents_video=latents_video,
@@ -1025,10 +1072,30 @@ class FastWAM(torch.nn.Module):
             pred_video = pred_video_posi
             pred_action = pred_action_posi
 
+            if record_this:
+                weights = self.mot.get_and_reset_attention_weights()
+                step_dir = os.path.join(vis_cfg["vis_dir"], f"infer_joint_{vis_tag}".rstrip("_"))
+                for info in weights:
+                    if info["layer_idx"] not in vis_cfg["vis_layers"]:
+                        continue
+                    save_action_attention_visualizations(
+                        attn_info=info,
+                        save_dir=step_dir,
+                        step_idx=step_idx,
+                        layer_idx=int(info["layer_idx"]),
+                        input_image=input_image,
+                        vggt_image=vggt_vis,
+                        video_grid_hw=video_grid_hw,
+                        video_tokens_per_frame=video_tpf,
+                        tag=vis_tag,
+                    )
+                self.mot.disable_record()
+
             latents_video = self.infer_video_scheduler.step(pred_video, step_delta_video, latents_video)
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)
             latents_video[:, :, 0:1] = first_frame_latents.clone()
 
+        self.mot.disable_record()
         action_out = latents_action[0].detach().to(device="cpu", dtype=torch.float32)
         if test_action_with_infer_action:
             if not torch.allclose(action_out, action_only_out, atol=1e-2, rtol=1e-2):
@@ -1058,8 +1125,15 @@ class FastWAM(torch.nn.Module):
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         tiled: bool = False,
-        vggt_image_is_pad: Optional[torch.Tensor] = None, 
+        vggt_image_is_pad: Optional[torch.Tensor] = None,
+        # ---- optional attention visualization (also via FASTWAM_ATTN_VIS_DIR) ----
+        vis_dir: Optional[str] = None,
+        vis_steps: Optional[list[int]] = None,
+        vis_layers: Optional[list[int]] = None,
+        vis_tag: str = "",
     ) -> dict[str, Any]:
+        from .yrc_mot_attn_vis import resolve_attn_vis_config, save_action_attention_visualizations
+
         self.eval()
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
             raise ValueError(
@@ -1159,7 +1233,8 @@ class FastWAM(torch.nn.Module):
             video_tokens_per_frame=int(video_pre["meta"]["tokens_per_frame"]),
             device=video_pre["tokens"].device,
         )
-        
+
+        self.mot.set_vis_cache_meta(video_seq_len=video_seq_len, spatial_seq_len=spatial_seq_len)
         video_spatial_kv_cache = self.mot.prefill_video_spatial_cache(
             video_tokens=video_pre["tokens"],
             video_freqs=video_pre["freqs"],
@@ -1174,14 +1249,37 @@ class FastWAM(torch.nn.Module):
             video_spatial_attention_mask=attention_mask[:video_seq_len + spatial_seq_len, :video_seq_len + spatial_seq_len],
         )
 
+        vis_cfg = resolve_attn_vis_config(
+            vis_dir=vis_dir,
+            vis_steps=vis_steps,
+            vis_layers=vis_layers,
+            num_inference_steps=num_inference_steps,
+            num_layers=self.mot.num_layers,
+        )
+        grid = video_pre["meta"]["grid_size"]  # (f, h, w)
+        video_grid_hw = (int(grid[1]), int(grid[2]))
+        video_tpf = int(video_pre["meta"]["tokens_per_frame"])
+        # First VGGT view for image-level overlay.
+        vggt_vis = vggt_image_is_pad
+        while vggt_vis.ndim > 3:
+            vggt_vis = vggt_vis[0]
+
         infer_timesteps_action, infer_deltas_action = self.infer_action_scheduler.build_inference_schedule(
             num_inference_steps=num_inference_steps,
             device=self.device,
             dtype=latents_action.dtype,
             shift_override=sigma_shift,
         )
-        for step_t_action, step_delta_action in zip(infer_timesteps_action, infer_deltas_action):
+        for step_idx, (step_t_action, step_delta_action) in enumerate(
+            zip(infer_timesteps_action, infer_deltas_action)
+        ):
             timestep_action = step_t_action.unsqueeze(0).to(dtype=latents_action.dtype, device=self.device)
+
+            record_this = vis_cfg is not None and step_idx in vis_cfg["vis_steps"]
+            if record_this:
+                self.mot.enable_record(layers=vis_cfg["vis_layers"])
+            else:
+                self.mot.disable_record()
 
             pred_action_posi = self._predict_action_noise_with_cache(
                 latents_action=latents_action,
@@ -1194,8 +1292,28 @@ class FastWAM(torch.nn.Module):
             )
             pred_action = pred_action_posi
 
+            if record_this:
+                weights = self.mot.get_and_reset_attention_weights()
+                step_dir = os.path.join(vis_cfg["vis_dir"], f"infer_action_{vis_tag}".rstrip("_"))
+                for info in weights:
+                    if info["layer_idx"] not in vis_cfg["vis_layers"]:
+                        continue
+                    save_action_attention_visualizations(
+                        attn_info=info,
+                        save_dir=step_dir,
+                        step_idx=step_idx,
+                        layer_idx=int(info["layer_idx"]),
+                        input_image=input_image,
+                        vggt_image=vggt_vis,
+                        video_grid_hw=video_grid_hw,
+                        video_tokens_per_frame=video_tpf,
+                        tag=vis_tag,
+                    )
+                self.mot.disable_record()
+
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)
 
+        self.mot.disable_record()
         return {
             "action": latents_action[0].detach().to(device="cpu", dtype=torch.float32),
         }

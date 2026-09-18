@@ -1,8 +1,13 @@
+import atexit
+import inspect
+import json
 import logging
 import os
+import shutil
 import sys
+import tempfile
 import time
-import inspect
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -28,6 +33,12 @@ from fastwam.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
 from fastwam.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
 
 logger = logging.getLogger(__name__)
+
+# Attn dumps (png/json) are written here first, then flushed to FASTWAM_ATTN_VIS_DIR.
+# Avoids broken/partial writes on ossfs under concurrent multi-experiment runs.
+ATTN_STAGING_ROOT = Path(
+    os.environ.get("ROBOTWIN_ATTN_STAGING", "/mnt/data/nas/yangrc/tmp/robotwin_attn_collect")
+)
 
 
 def _is_none_like(value: Any) -> bool:
@@ -102,12 +113,22 @@ def _compose_sim_cfg(
     sim_cfg_path: Optional[str],
     sim_cfg_name: Optional[str],
     sim_task: Optional[str],
+    sim_hydra_overrides: Optional[Any] = None,
 ) -> DictConfig:
     config_name = _resolve_sim_cfg_name(sim_cfg_path=sim_cfg_path, sim_cfg_name=sim_cfg_name)
     configs_root = (PROJECT_ROOT / "configs").resolve()
-    overrides = []
+    overrides: list[str] = []
     if not _is_none_like(sim_task):
         overrides.append(f"task={str(sim_task)}")
+
+    # Forward model.* (etc.) overrides from eval_robotwin_single_yrc.py
+    extra = sim_hydra_overrides
+    if isinstance(extra, str) and extra.strip():
+        import json
+
+        extra = json.loads(extra)
+    if isinstance(extra, (list, tuple)):
+        overrides.extend(str(x) for x in extra if str(x).strip())
 
     if GlobalHydra.instance().is_initialized():
         GlobalHydra.instance().clear()
@@ -183,6 +204,29 @@ class WorldActionRobotWinPolicy:
         self.episode_count = 0
         self.step_count = 0
         self._timing_rollout = {"infer_s": 0.0, "sim_s": 0.0}
+        # Attention collection quotas (env): stop once both targets are met.
+        self._attn_target_succ = int(os.environ.get("FASTWAM_ATTN_COLLECT_SUCC", "0") or "0")
+        self._attn_target_fail = int(os.environ.get("FASTWAM_ATTN_COLLECT_FAIL", "0") or "0")
+        self._attn_kept_succ = 0
+        self._attn_kept_fail = 0
+        self._attn_last_dump_dir: Optional[str] = None
+        self._attn_last_vis_tag: Optional[str] = None
+        self._attn_ep_dump_dirs: list = []
+        self._attn_manifest_path: Optional[str] = None
+        self._attn_vis_final_dir: Optional[str] = None
+        self._attn_vis_staging_dir: Optional[str] = None
+        self._attn_vis_flushed = False
+        self._setup_attn_vis_staging()
+        if self._attn_target_succ > 0 or self._attn_target_fail > 0:
+            root = os.environ.get("FASTWAM_ATTN_VIS_DIR") or os.environ.get("ATTN_VIS_DIR")
+            if root:
+                self._attn_manifest_path = os.path.join(root, "collect_manifest.jsonl")
+                logger.info(
+                    "Attn collect quotas: succ>=%d fail>=%d (manifest=%s)",
+                    self._attn_target_succ,
+                    self._attn_target_fail,
+                    self._attn_manifest_path,
+                )
 
         logger.info(
             "Initialized WorldActionRobotWinPolicy | ckpt=%s | stats=%s | horizon=%d | replan=%d",
@@ -260,31 +304,213 @@ class WorldActionRobotWinPolicy:
             "seed": self.seed,
             "rand_device": self.rand_device,
             "tiled": self.tiled,
-            "vggt_image_is_pad": processed_vggt_images, 
         }
-        if "num_video_frames" in inspect.signature(self.model.infer_joint).parameters:
+        infer_sig = inspect.signature(self.model.infer_action).parameters
+        # VGGT / spatial models accept this; plain FastWAM / depth action-only do not.
+        if "vggt_image_is_pad" in infer_sig:
+            infer_kwargs["vggt_image_is_pad"] = processed_vggt_images
+        # FastWAMFutureJoint.infer_action -> infer_joint needs video length;
+        # plain FastWAMFuture.infer_action does not accept this kwarg.
+        if "num_video_frames" in infer_sig:
             infer_kwargs["num_video_frames"] = int(self._num_video_frames)
+        # Attention vis lives on infer_action (env: FASTWAM_ATTN_VIS_DIR).
+        # FIRST_REPLAN_ONLY=1 → only episode first replan; 0 → every replan (episode frame).
+        vis_root = os.environ.get("FASTWAM_ATTN_VIS_DIR") or os.environ.get("ATTN_VIS_DIR")
+        if vis_root:
+            if self.attn_collection_complete():
+                infer_kwargs["enable_attn_vis"] = False
+            else:
+                first_only = os.environ.get("FASTWAM_ATTN_VIS_FIRST_REPLAN_ONLY", "1") == "1"
+                if (not first_only) or self.step_count == 0:
+                    vis_tag = f"ep{self.episode_count:04d}_r{self.step_count:04d}"
+                    infer_kwargs["vis_tag"] = vis_tag
+                    self._attn_last_vis_tag = vis_tag
+                    self._attn_last_dump_dir = os.path.join(vis_root, f"infer_action_{vis_tag}")
+                    self._attn_ep_dump_dirs.append(self._attn_last_dump_dir)
+                else:
+                    infer_kwargs["enable_attn_vis"] = False
         infer_t0 = time.perf_counter() if self.timing_enabled else 0.0
         with torch.no_grad():
-            pred = self.model.infer_joint(**infer_kwargs)
+            pred = self.model.infer_action(**infer_kwargs)
         if self.timing_enabled:
             self._timing_rollout["infer_s"] += time.perf_counter() - infer_t0
 
-        video = pred["video"]  # [C, T, H, W], range [-1, 1]
-        video = ((video + 1) * 127.5).clamp(0, 255).cpu().numpy().astype(np.uint8)
-        video = np.transpose(video, (1, 2, 3, 0))  # [T, H, W, C]
-        
-        import imageio
-        save_video_dir = "/mnt/data/nas/yangrc/see_all_"
-        imageio.mimwrite(
-            # f"{self.save_video_dir}/episode_{self.episode_count:04d}_step_{self.step_count:04d}.mp4",
-            f"{save_video_dir}/episode_{self.episode_count:04d}_step_{self.step_count:04d}.mp4",
-            video, fps=8
-        )
-    
         action_tensor = pred["action"]  # [T, D]
         action_chunk = self._denormalize_action(action_tensor)[0]  # [T, D]
         return action_chunk
+
+    def _setup_attn_vis_staging(self) -> None:
+        """Redirect FASTWAM_ATTN_VIS_DIR to a unique local tmp dir; flush to final later.
+
+        Concurrent experiments each get an exclusive mkdtemp under ROBOTWIN_ATTN_STAGING.
+        Set FASTWAM_ATTN_VIS_NO_STAGING=1 to write directly to FASTWAM_ATTN_VIS_DIR.
+        """
+        final_root = os.environ.get("FASTWAM_ATTN_VIS_DIR") or os.environ.get("ATTN_VIS_DIR")
+        if not final_root:
+            return
+        no_staging = os.environ.get("FASTWAM_ATTN_VIS_NO_STAGING", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "y",
+        }
+        if no_staging:
+            self._attn_vis_final_dir = final_root
+            return
+
+        ATTN_STAGING_ROOT.mkdir(parents=True, exist_ok=True)
+        staging = tempfile.mkdtemp(
+            prefix=f"pid{os.getpid()}_{uuid.uuid4().hex[:8]}_",
+            dir=str(ATTN_STAGING_ROOT),
+        )
+        self._attn_vis_final_dir = final_root
+        self._attn_vis_staging_dir = staging
+        os.environ["FASTWAM_ATTN_VIS_DIR"] = staging
+        os.environ["ATTN_VIS_DIR"] = staging
+        atexit.register(self._flush_attn_vis_to_final)
+        logger.info("Attn vis staging enabled: %s -> final %s", staging, final_root)
+
+    def _flush_attn_vis_to_final(self) -> None:
+        """Copy staged attn dumps (and manifest) to the original FASTWAM_ATTN_VIS_DIR."""
+        if self._attn_vis_flushed:
+            return
+        staging = self._attn_vis_staging_dir
+        final = self._attn_vis_final_dir
+        if not staging or not final:
+            self._attn_vis_flushed = True
+            return
+        if not os.path.isdir(staging):
+            self._attn_vis_flushed = True
+            return
+
+        os.makedirs(final, exist_ok=True)
+        for name in os.listdir(staging):
+            src = os.path.join(staging, name)
+            dst = os.path.join(final, name)
+            if os.path.isdir(src):
+                if os.path.isdir(dst):
+                    shutil.rmtree(dst, ignore_errors=True)
+                shutil.copytree(src, dst)
+            elif os.path.isfile(src):
+                shutil.copy2(src, dst)
+
+        man_final = os.path.join(final, "collect_manifest.jsonl")
+        if os.path.isfile(man_final):
+            lines_out = []
+            with open(man_final, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    rec["dump_dirs"] = [
+                        (d.replace(staging, final) if isinstance(d, str) else d)
+                        for d in rec.get("dump_dirs", [])
+                    ]
+                    rec["vis_root"] = final
+                    lines_out.append(json.dumps(rec, ensure_ascii=False))
+            with open(man_final, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines_out) + ("\n" if lines_out else ""))
+
+        shutil.rmtree(staging, ignore_errors=True)
+        os.environ["FASTWAM_ATTN_VIS_DIR"] = final
+        os.environ["ATTN_VIS_DIR"] = final
+        if self._attn_manifest_path:
+            self._attn_manifest_path = man_final
+        self._attn_vis_staging_dir = None
+        self._attn_vis_flushed = True
+        logger.info("Flushed attn vis staging -> final: %s", final)
+
+    def attn_collection_complete(self) -> bool:
+        if self._attn_target_succ <= 0 and self._attn_target_fail <= 0:
+            return False
+        return (
+            self._attn_kept_succ >= self._attn_target_succ
+            and self._attn_kept_fail >= self._attn_target_fail
+        )
+
+    def report_episode_result(self, success: bool) -> bool:
+        """Label all attn dumps for this episode by success/fail; drop extras past quota.
+
+        Returns True when both succ/fail quotas are satisfied.
+        """
+        if self._attn_target_succ <= 0 and self._attn_target_fail <= 0:
+            return False
+
+        ep = int(self.episode_count)
+        vis_tag = self._attn_last_vis_tag
+        dump_dirs = list(self._attn_ep_dump_dirs)
+        self._attn_last_dump_dir = None
+        self._attn_last_vis_tag = None
+        self._attn_ep_dump_dirs = []
+
+        # Also pick up any matching dirs on disk (robust to missed bookkeeping).
+        vis_root = os.environ.get("FASTWAM_ATTN_VIS_DIR") or os.environ.get("ATTN_VIS_DIR")
+        if vis_root and os.path.isdir(vis_root):
+            prefix = f"infer_action_ep{ep:04d}_r"
+            for name in os.listdir(vis_root):
+                path = os.path.join(vis_root, name)
+                if not os.path.isdir(path):
+                    continue
+                if name.startswith(prefix) and not name.endswith("_success") and not name.endswith("_fail"):
+                    if path not in dump_dirs:
+                        dump_dirs.append(path)
+
+        need_succ = self._attn_kept_succ < self._attn_target_succ
+        need_fail = self._attn_kept_fail < self._attn_target_fail
+        keep = (success and need_succ) or ((not success) and need_fail)
+
+        labeled_dirs = []
+        label = "success" if success else "fail"
+        for dump_dir in dump_dirs:
+            if not dump_dir or not os.path.isdir(dump_dir):
+                continue
+            if keep:
+                labeled = f"{dump_dir}_{label}"
+                if os.path.exists(labeled):
+                    shutil.rmtree(labeled, ignore_errors=True)
+                os.rename(dump_dir, labeled)
+                labeled_dirs.append(labeled)
+            else:
+                shutil.rmtree(dump_dir, ignore_errors=True)
+
+        if keep:
+            if success:
+                self._attn_kept_succ += 1
+            else:
+                self._attn_kept_fail += 1
+
+        record = {
+            "episode_count": ep,
+            "vis_tag": vis_tag,
+            "success": bool(success),
+            "kept": bool(keep),
+            "n_dumps": len(labeled_dirs) if keep else 0,
+            "dump_dirs": labeled_dirs if keep else [],
+            "kept_succ": self._attn_kept_succ,
+            "kept_fail": self._attn_kept_fail,
+            "target_succ": self._attn_target_succ,
+            "target_fail": self._attn_target_fail,
+        }
+        if self._attn_manifest_path:
+            os.makedirs(os.path.dirname(self._attn_manifest_path) or ".", exist_ok=True)
+            with open(self._attn_manifest_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        logger.info(
+            "Attn collect ep=%04d success=%s kept=%s dumps=%d | succ %d/%d fail %d/%d",
+            ep,
+            success,
+            keep,
+            len(labeled_dirs) if keep else 0,
+            self._attn_kept_succ,
+            self._attn_target_succ,
+            self._attn_kept_fail,
+            self._attn_target_fail,
+        )
+        done = self.attn_collection_complete()
+        if done:
+            self._flush_attn_vis_to_final()
+        return done
 
     def _fill_action_queue(self, observation: Dict[str, Any], instruction: str) -> None:
         action_chunk = self._infer_action_chunk(observation=observation, instruction=instruction)
@@ -330,7 +556,16 @@ class WorldActionRobotWinPolicy:
         self.pending_actions.clear()
         self.episode_count += 1
         self.step_count = 0
+        self._attn_ep_dump_dirs = []
+        self._attn_last_dump_dir = None
+        self._attn_last_vis_tag = None
         self.reset_timing_rollout()
+        # AVA variant: clear recurrent visual belief between episodes.
+        if hasattr(self.model, "reset_ava_state"):
+            self.model.reset_ava_state()
+        # AVA variant: clear recurrent visual belief between episodes.
+        if hasattr(self.model, "reset_ava_state"):
+            self.model.reset_ava_state()
 
 
 def encode_obs(observation: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -345,6 +580,7 @@ def get_model(usr_args: Dict[str, Any]):
         sim_cfg_path=sim_cfg_path,
         sim_cfg_name=sim_cfg_name,
         sim_task=sim_task,
+        sim_hydra_overrides=usr_args.get("sim_hydra_overrides"),
     )
 
     checkpoint_path = usr_args.get("ckpt_setting")

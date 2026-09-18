@@ -1,0 +1,25 @@
+# @package _global_
+# 4) task-clean 5-task overlap
+
+defaults:
+  - override /data: robotwin_yrc_clean_select5
+  - override /model: fastwam_yrc_mot_dit
+  - _self_
+
+batch_size: 4
+num_workers: 8
+
+model:
+  mot_checkpoint_mixed_attn: false
+
+lr_scheduler_type: "cosine"
+learning_rate: 1e-4
+num_epochs: 50
+max_steps: null
+log_every: 10
+save_every: 10000
+eval_every: 100
+
+gradient_accumulation_steps: 1
+weight_decay: 1e-2
+resume: null

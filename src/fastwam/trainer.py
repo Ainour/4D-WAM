@@ -86,6 +86,9 @@ class Wan22Trainer:
         proprio_encoder = getattr(self.model, "proprio_encoder", None)
         if proprio_encoder is not None:
             trainable_params.extend(list(proprio_encoder.parameters()))
+        spatial_perceiver = getattr(self.model, "spatial_perceiver", None)
+        if spatial_perceiver is not None:
+            trainable_params.extend(list(spatial_perceiver.parameters()))
         self.optimizer = torch.optim.AdamW(
             trainable_params,
             lr=self.learning_rate,
@@ -293,6 +296,10 @@ class Wan22Trainer:
         if proprio_encoder is not None:
             proprio_encoder.train()
             proprio_encoder.requires_grad_(True)
+        spatial_perceiver = getattr(model, "spatial_perceiver", None)
+        if spatial_perceiver is not None:
+            spatial_perceiver.train()
+            spatial_perceiver.requires_grad_(True)
 
     @staticmethod
     def _to_batched_eval_sample(sample):
