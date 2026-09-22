@@ -380,7 +380,6 @@ class FastWAMFutureASBridgeBase(FastWAMFutureAntiCollapse):
             "metric_spatial_curr_offdiag_cos": curr_offdiag,
             "metric_spatial_future_offdiag_cos": fut_offdiag,
             "metric_spatial_curr_feat_std": curr_feat_std,
-            "metric_as_mode": self.as_mode,
         }
         if hasattr(self.mot, "_as_last_metric"):
             loss_dict.update(getattr(self.mot, "_as_last_metric", {}) or {})

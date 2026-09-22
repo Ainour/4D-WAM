@@ -6,10 +6,10 @@ from typing import Any, Optional
 
 import torch
 
-from .yrc_fastwam_as_bridge_base import FastWAMFutureASBridgeBase
+from .yrc_fastwam_as_bridge_base_layout import FastWAMFutureASBridgeBaseLayout
 
 
-class FastWAMFutureASFuse(FastWAMFutureASBridgeBase):
+class FastWAMFutureASFuse(FastWAMFutureASBridgeBaseLayout):
     as_mode = "fuse"
 
     def infer_action(self, *args, **kwargs) -> dict[str, Any]:
