@@ -372,6 +372,7 @@ class MoT(nn.Module):
         spatial_freqs: torch.Tensor,
         spatial_t_mod: torch.Tensor,
         video_spatial_attention_mask: torch.Tensor,
+        spatial_context_payload: Optional[dict] = None,
     ) -> tuple[list[dict[str, torch.Tensor]], list[dict[str, torch.Tensor]]]:
         """Prefill video and spatial branches together and cache per-layer K/V.
 
@@ -388,6 +389,8 @@ class MoT(nn.Module):
             spatial_t_mod: Spatial time modulation tensor.
             video_spatial_attention_mask: Joint [video+spatial] attention mask,
                 shape [Sv+Ssp, Sv+Ssp].
+            spatial_context_payload: Optional dict for spatial cross-attention.
+                Defaults to None (previous behavior).
 
         Returns:
             A tuple of two layer-wise cache lists:
@@ -476,7 +479,7 @@ class MoT(nn.Module):
                 gate_mlp=spatial_io[7],
                 use_gradient_checkpointing=spatial_io[8],
                 mixed_slice=mixed_spatial,
-                context_payload=None,
+                context_payload=spatial_context_payload,
             )
 
         return kv_cache

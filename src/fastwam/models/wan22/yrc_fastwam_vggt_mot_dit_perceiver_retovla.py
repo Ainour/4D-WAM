@@ -8,6 +8,7 @@ Does **not** modify existing MoT / register_perceiver files.
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable, Optional, Tuple, Union
 
 import torch
@@ -41,7 +42,12 @@ class FastWAM(_BaseFastWAM):
         retovla_in_dim: int = 2048,
         **kwargs,
     ):
-        model = super().from_wan22_pretrained(device=device, torch_dtype=torch_dtype, **kwargs)
+        parent_sig = inspect.signature(_BaseFastWAM.from_wan22_pretrained)
+        allowed = {name for name in parent_sig.parameters if name not in {"cls", "self"}}
+        parent_kwargs = {k: v for k, v in kwargs.items() if k in allowed}
+        model = super().from_wan22_pretrained(
+            device=device, torch_dtype=torch_dtype, **parent_kwargs
+        )
 
         # Swap MoT → MoTRetoVLA without touching the original MoT class.
         old_mot = model.mot

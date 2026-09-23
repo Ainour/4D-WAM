@@ -89,6 +89,15 @@ class Wan22Trainer:
         spatial_perceiver = getattr(self.model, "spatial_perceiver", None)
         if spatial_perceiver is not None:
             trainable_params.extend(list(spatial_perceiver.parameters()))
+        geo_modulator = getattr(self.model, "geo_modulator", None)
+        if geo_modulator is not None:
+            trainable_params.extend(list(geo_modulator.parameters()))
+        spatial_to_video = getattr(self.model, "spatial_to_video", None)
+        if spatial_to_video is not None:
+            trainable_params.extend(list(spatial_to_video.parameters()))
+        fuse_gate = getattr(self.model, "fuse_gate", None)
+        if isinstance(fuse_gate, torch.nn.Parameter):
+            trainable_params.append(fuse_gate)
         self.optimizer = torch.optim.AdamW(
             trainable_params,
             lr=self.learning_rate,
@@ -300,6 +309,17 @@ class Wan22Trainer:
         if spatial_perceiver is not None:
             spatial_perceiver.train()
             spatial_perceiver.requires_grad_(True)
+        geo_modulator = getattr(model, "geo_modulator", None)
+        if geo_modulator is not None:
+            geo_modulator.train()
+            geo_modulator.requires_grad_(True)
+        spatial_to_video = getattr(model, "spatial_to_video", None)
+        if spatial_to_video is not None:
+            spatial_to_video.train()
+            spatial_to_video.requires_grad_(True)
+        fuse_gate = getattr(model, "fuse_gate", None)
+        if isinstance(fuse_gate, torch.nn.Parameter):
+            fuse_gate.requires_grad_(True)
 
     @staticmethod
     def _to_batched_eval_sample(sample):

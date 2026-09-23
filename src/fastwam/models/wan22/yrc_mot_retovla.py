@@ -131,12 +131,6 @@ class MoTRetoVLA(MoT):
                 k_cat=k_cat,
                 v_cat=v_cat,
                 attention_mask=layer_mask,
-                layer_idx=layer_idx,
-                expert_order=list(self.expert_order),
-                seq_lens=seq_lens,
-                query_mode="joint",
-                key_expert_order=key_expert_order,
-                key_seq_lens=key_seq_lens,
             )
 
             start = 0
@@ -262,12 +256,6 @@ class MoTRetoVLA(MoT):
                 k_cat=k_cat,
                 v_cat=v_cat,
                 attention_mask=layer_action_mask,
-                layer_idx=layer_idx,
-                expert_order=["action"],
-                seq_lens=[action_seq_len],
-                query_mode="action_only",
-                key_expert_order=key_expert_order,
-                key_seq_lens=key_seq_lens,
             )
             x = self._apply_post_with_optional_checkpoint(
                 block=block,

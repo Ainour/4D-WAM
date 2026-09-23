@@ -31,6 +31,7 @@ if str(SRC_ROOT) not in sys.path:
 from fastwam.datasets.lerobot.processors.fastwam_processor_yrc import FastWAMProcessor
 from fastwam.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
 from fastwam.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
+from fastwam.diagnostics.traj_dump import TrajEpisodeRecorder, extract_step_sensors
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +228,12 @@ class WorldActionRobotWinPolicy:
                     self._attn_target_fail,
                     self._attn_manifest_path,
                 )
+
+        # Process diagnostics. FASTWAM_TRAJ_DIAG_DIR is the OSS final dir;
+        # writes stay on NAS until process exit (see TrajEpisodeRecorder).
+        self._traj_recorder: Optional[TrajEpisodeRecorder] = TrajEpisodeRecorder.from_env()
+        if self._traj_recorder is not None and not self._traj_recorder.ckpt:
+            self._traj_recorder.ckpt = str(checkpoint_path)
 
         logger.info(
             "Initialized WorldActionRobotWinPolicy | ckpt=%s | stats=%s | horizon=%d | replan=%d",
@@ -430,12 +437,21 @@ class WorldActionRobotWinPolicy:
         )
 
     def report_episode_result(self, success: bool) -> bool:
-        """Label all attn dumps for this episode by success/fail; drop extras past quota.
+        """Finalize traj dump (if enabled) and label attn dumps by success/fail.
 
-        Returns True when both succ/fail quotas are satisfied.
+        Returns True when every active collector (attn and/or traj) has met quotas.
+        Traj files stay on NAS until process exit, then flush to OSS.
         """
-        if self._attn_target_succ <= 0 and self._attn_target_fail <= 0:
-            return False
+        traj_active = self._traj_recorder is not None and self._traj_recorder.active
+        if traj_active:
+            self._traj_recorder.finalize_episode(
+                success=bool(success),
+                extra_meta={"episode_count": int(self.episode_count)},
+            )
+
+        attn_active = self._attn_target_succ > 0 or self._attn_target_fail > 0
+        if not attn_active:
+            return bool(traj_active and self._traj_recorder.quotas_met())
 
         ep = int(self.episode_count)
         vis_tag = self._attn_last_vis_tag
@@ -510,7 +526,8 @@ class WorldActionRobotWinPolicy:
         done = self.attn_collection_complete()
         if done:
             self._flush_attn_vis_to_final()
-        return done
+        traj_done = (not traj_active) or self._traj_recorder.quotas_met()
+        return bool(done and traj_done)
 
     def _fill_action_queue(self, observation: Dict[str, Any], instruction: str) -> None:
         action_chunk = self._infer_action_chunk(observation=observation, instruction=instruction)
@@ -522,6 +539,8 @@ class WorldActionRobotWinPolicy:
         return not self.pending_actions
 
     def step(self, task_env, observation: Optional[Dict[str, Any]]) -> None:
+        is_replan = not self.pending_actions
+        replan_step = int(self.step_count) if is_replan else -1
         if not self.pending_actions:
             if observation is None:
                 raise ValueError(
@@ -529,6 +548,18 @@ class WorldActionRobotWinPolicy:
                     "(replan step for fastwam)."
                 )
             instruction = task_env.get_instruction()
+            if self._traj_recorder is not None and self._traj_recorder.active:
+                task_name = None
+                try:
+                    task_name = getattr(task_env, "task_name", None) or getattr(
+                        task_env, "name", None
+                    )
+                except Exception:
+                    task_name = None
+                self._traj_recorder.set_context(
+                    instruction=str(instruction or ""),
+                    task_name=str(task_name) if task_name else None,
+                )
             self._fill_action_queue(observation=observation, instruction=instruction)
 
         if not self.pending_actions:
@@ -540,6 +571,26 @@ class WorldActionRobotWinPolicy:
         task_env.take_action(action, action_type="qpos")
         if self.timing_enabled:
             self._timing_rollout["sim_s"] += time.perf_counter() - sim_t0
+
+        if self._traj_recorder is not None and self._traj_recorder.active:
+            sensors = extract_step_sensors(observation=observation, task_env=task_env)
+            attn_dir = ""
+            if is_replan and self._attn_last_dump_dir:
+                attn_dir = str(self._attn_last_dump_dir)
+            try:
+                eval_succ = bool(getattr(task_env, "eval_success", False))
+            except Exception:
+                eval_succ = False
+            self._traj_recorder.record_step(
+                t=int(self.step_count),
+                action=np.asarray(action, dtype=np.float32),
+                sensors=sensors,
+                eval_success_so_far=eval_succ,
+                is_replan=bool(is_replan),
+                replan_step=int(replan_step) if is_replan else -1,
+                attn_dump_dir=attn_dir,
+            )
+
         self.step_count += 1
 
     def reset_timing_rollout(self) -> None:
@@ -560,6 +611,20 @@ class WorldActionRobotWinPolicy:
         self._attn_last_dump_dir = None
         self._attn_last_vis_tag = None
         self.reset_timing_rollout()
+        if self._traj_recorder is not None and self._traj_recorder.active:
+            seed = None
+            try:
+                seed_raw = os.environ.get("FASTWAM_TRAJ_SEED")
+                if seed_raw is not None and str(seed_raw).strip() != "":
+                    seed = int(seed_raw)
+            except Exception:
+                seed = None
+            self._traj_recorder.begin_episode(
+                episode_idx=int(self.episode_count),
+                seed=seed,
+                instruction="",
+                task_name=self._traj_recorder.task_name,
+            )
         # AVA variant: clear recurrent visual belief between episodes.
         if hasattr(self.model, "reset_ava_state"):
             self.model.reset_ava_state()

@@ -17,7 +17,7 @@ Goal: keep a shared trainable Perceiver; use future prediction to enrich
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -92,6 +92,15 @@ class FastWAMFutureAntiCollapse(FastWAMFuture):
         std = latents.float().std(dim=1, unbiased=False)
         return F.relu(float(target_std) - std).mean()
 
+    def _fuse_geometry_streams(
+        self,
+        video_tokens: torch.Tensor,
+        spatial_curr: torch.Tensor,
+        tokens_per_frame: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Hook for geometry→video modulators. Default leaves both streams unchanged."""
+        return video_tokens, spatial_curr
+
     def training_loss(self, sample, tiled: bool = False):
         inputs = self.build_inputs(sample, tiled=tiled)
         input_latents = inputs["input_latents"]
@@ -139,6 +148,11 @@ class FastWAMFutureAntiCollapse(FastWAMFuture):
         vggt_images = sample["vggt_image_is_pad"].to(device=self.device, dtype=video_tokens.dtype)
         spatial_curr = self._encode_vggt_spatial(vggt_images[:, 0:1].contiguous())
         spatial_future_gt = self._encode_vggt_spatial(vggt_images[:, -1:].contiguous())
+
+        # Optional geometry↔video modulators (GeoHAT / VGDP subclasses). Default: no-op.
+        video_tokens, spatial_curr = self._fuse_geometry_streams(
+            video_tokens, spatial_curr, tokens_per_frame
+        )
 
         # Fixed prediction target: do not backprop flow MSE into last-frame encode.
         # Curr encode stays live so future queries can shape spatial_curr via MoT.
