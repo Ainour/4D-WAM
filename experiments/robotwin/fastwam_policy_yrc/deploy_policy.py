@@ -293,6 +293,36 @@ class WorldActionRobotWinPolicy:
         # print(obs_data['head_camera']['rgb'].shape)
         return image_tensor, processed_vggt_images
 
+    def _infer_action_accepts(self, name: str) -> bool:
+        """True if ``model.infer_action`` accepts ``name`` (incl. **kwargs wrappers)."""
+        method = self.model.infer_action
+        try:
+            sig = inspect.signature(method)
+        except (TypeError, ValueError):
+            return False
+        if name in sig.parameters:
+            return True
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if not has_var_kw:
+            return False
+        # Transparent *args/**kwargs override (GeoHAT / ASFuse / Spotlight): find a
+        # concrete signature on the MRO that lists ``name``.
+        for cls in type(self.model).mro():
+            raw = cls.__dict__.get("infer_action")
+            if raw is None:
+                continue
+            if isinstance(raw, (staticmethod, classmethod)):
+                raw = raw.__func__
+            try:
+                csig = inspect.signature(raw)
+            except (TypeError, ValueError):
+                continue
+            if name in csig.parameters:
+                return True
+        return False
+
     def _infer_action_chunk(self, observation: Dict[str, Any], instruction: str) -> np.ndarray:
         image_tensor, processed_vggt_images = self._build_robotwin_image_tensor(observation)
         state_vector = np.asarray(observation["joint_action"]["vector"], dtype=np.float32)
@@ -312,13 +342,12 @@ class WorldActionRobotWinPolicy:
             "rand_device": self.rand_device,
             "tiled": self.tiled,
         }
-        infer_sig = inspect.signature(self.model.infer_action).parameters
-        # VGGT / spatial models accept this; plain FastWAM / depth action-only do not.
-        if "vggt_image_is_pad" in infer_sig:
+        # VGGT / spatial models need vggt_image_is_pad; Joint needs num_video_frames.
+        # GeoHAT / ASFuse / Spotlight wrap infer_action as (*args, **kwargs), so a
+        # direct signature check misses the parent params — walk the MRO.
+        if self._infer_action_accepts("vggt_image_is_pad"):
             infer_kwargs["vggt_image_is_pad"] = processed_vggt_images
-        # FastWAMFutureJoint.infer_action -> infer_joint needs video length;
-        # plain FastWAMFuture.infer_action does not accept this kwarg.
-        if "num_video_frames" in infer_sig:
+        if self._infer_action_accepts("num_video_frames"):
             infer_kwargs["num_video_frames"] = int(self._num_video_frames)
         # Attention vis lives on infer_action (env: FASTWAM_ATTN_VIS_DIR).
         # FIRST_REPLAN_ONLY=1 → only episode first replan; 0 → every replan (episode frame).
