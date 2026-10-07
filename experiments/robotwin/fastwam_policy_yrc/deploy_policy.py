@@ -232,6 +232,10 @@ class WorldActionRobotWinPolicy:
         # Process diagnostics. FASTWAM_TRAJ_DIAG_DIR is the OSS final dir;
         # writes stay on NAS until process exit (see TrajEpisodeRecorder).
         self._traj_recorder: Optional[TrajEpisodeRecorder] = TrajEpisodeRecorder.from_env()
+        self._mechanism_enabled = os.environ.get("FASTWAM_MECHANISM_DIAG", "0") == "1"
+        self._mechanism_intervention = os.environ.get("FASTWAM_DIAG_INTERVENTION", "none")
+        if (self._mechanism_enabled or self._mechanism_intervention != "none") and self._traj_recorder is None:
+            raise ValueError("Mechanism diagnostics/interventions require FASTWAM_TRAJ_DIAG_DIR for provenance")
         if self._traj_recorder is not None and not self._traj_recorder.ckpt:
             self._traj_recorder.ckpt = str(checkpoint_path)
 
@@ -367,7 +371,15 @@ class WorldActionRobotWinPolicy:
                     infer_kwargs["enable_attn_vis"] = False
         infer_t0 = time.perf_counter() if self.timing_enabled else 0.0
         with torch.no_grad():
-            pred = self.model.infer_action(**infer_kwargs)
+            if self._mechanism_enabled or self._mechanism_intervention != "none":
+                from fastwam.diagnostics.mechanism import MechanismRecorder
+                layer_text = os.environ.get("FASTWAM_DIAG_LAYERS", "0,14,29")
+                layers = None if layer_text == "all" else [int(v) for v in layer_text.split(",")]
+                with MechanismRecorder(self.model, intervention=self._mechanism_intervention, layers=layers) as diag:
+                    pred = self.model.infer_action(**infer_kwargs)
+                self._traj_recorder.record_inference(diag.payload(step=self.step_count))
+            else:
+                pred = self.model.infer_action(**infer_kwargs)
         if self.timing_enabled:
             self._timing_rollout["infer_s"] += time.perf_counter() - infer_t0
 
@@ -475,7 +487,12 @@ class WorldActionRobotWinPolicy:
         if traj_active:
             self._traj_recorder.finalize_episode(
                 success=bool(success),
-                extra_meta={"episode_count": int(self.episode_count)},
+                extra_meta={"episode_count": int(self.episode_count),
+                            "intervention": self._mechanism_intervention,
+                            "policy_seed": self.seed,
+                            "num_inference_steps": self.num_inference_steps,
+                            "replan_steps": self.replan_steps,
+                            "action_horizon": self.action_horizon},
             )
 
         attn_active = self._attn_target_succ > 0 or self._attn_target_fail > 0
@@ -602,7 +619,9 @@ class WorldActionRobotWinPolicy:
             self._timing_rollout["sim_s"] += time.perf_counter() - sim_t0
 
         if self._traj_recorder is not None and self._traj_recorder.active:
-            sensors = extract_step_sensors(observation=observation, task_env=task_env)
+            # The observation precedes take_action and may be omitted between
+            # replans. Read all recorded robot sensors at the same post-action time.
+            sensors = extract_step_sensors(observation=None, task_env=task_env)
             attn_dir = ""
             if is_replan and self._attn_last_dump_dir:
                 attn_dir = str(self._attn_last_dump_dir)
@@ -625,6 +644,13 @@ class WorldActionRobotWinPolicy:
     def reset_timing_rollout(self) -> None:
         self._timing_rollout["infer_s"] = 0.0
         self._timing_rollout["sim_s"] = 0.0
+
+    def set_eval_context(self, **context) -> None:
+        if self._traj_recorder is not None:
+            self._traj_recorder.set_eval_context(**context)
+
+    def allow_collection_early_stop(self) -> bool:
+        return self._traj_recorder is None or self._traj_recorder.sampling != "full"
 
     def get_timing_rollout(self) -> Dict[str, float]:
         return {

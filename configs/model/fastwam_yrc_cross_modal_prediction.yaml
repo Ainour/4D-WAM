@@ -1,0 +1,8 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_image_spatial_factories.create_cross_modal_prediction
+cross_prediction_shared_dim: 256
+cross_prediction_loss_weight: 0.05
+cross_prediction_variance_target: 0.5

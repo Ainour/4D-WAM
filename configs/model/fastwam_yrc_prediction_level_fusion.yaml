@@ -1,0 +1,6 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_image_spatial_factories.create_prediction_level_fusion
+prediction_fusion_hidden: 256

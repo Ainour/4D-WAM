@@ -225,6 +225,7 @@ def resolve_attn_vis_config(
         "vis_heads": set(resolved_heads) if resolved_heads is not None else None,
         "per_head": bool(per_head),
         "skip_image": skip_image,
+        "projection": os.environ.get("FASTWAM_ATTN_PROJECTION", "v2").strip().lower(),
         "call_idx": _ATTN_VIS_CALLS,
     }
 
@@ -892,5 +893,25 @@ def save_action_attention_visualizations(
                 fig.savefig(os.path.join(image_dir, f"{prefix}_spatial.png"), dpi=150, bbox_inches="tight")
                 plt.close(fig)
 
-    np.savez_compressed(os.path.join(numeric_dir, f"{prefix}_action_to_key.npz"), **npz_payload)
+    npz_path = os.path.join(numeric_dir, f"{prefix}_action_to_key.npz")
+    try:
+        # Write via local NamedTemporaryFile then os.replace — ossfs rejects zip seek
+        # used by np.savez_compressed when writing directly to the mount.
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            np.savez_compressed(tmp_path, **npz_payload)
+            os.replace(tmp_path, npz_path)
+        except OSError:
+            # Fall back: loose .npy (no zip) when even replace/copy is flaky.
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            for key, val in npz_payload.items():
+                np.save(os.path.join(numeric_dir, f"{prefix}_{key}.npy"), val)
+    except Exception as exc:
+        logger.warning("Failed to save numeric attn dump (%s); continuing with figures.", exc)
     logger.info(f"Saved MoT attn vis + numeric under {save_dir} ({prefix})")

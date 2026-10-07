@@ -1031,6 +1031,7 @@ class FastWAMFuture(torch.nn.Module):
     ) -> dict[str, Any]:
         """Action-only infer: action never attends future spatial, so SF is omitted."""
         from .yrc_mot_attn_vis import resolve_attn_vis_config, save_action_attention_visualizations
+        from .yrc_attention_projection_v2 import save_attention_projection_v2
         import os
 
         del negative_prompt, text_cfg_scale
@@ -1225,19 +1226,38 @@ class FastWAMFuture(torch.nn.Module):
                 for info in weights:
                     if info["layer_idx"] not in vis_cfg["vis_layers"]:
                         continue
-                    save_action_attention_visualizations(
-                        attn_info=info,
-                        save_dir=step_dir,
-                        step_idx=step_idx,
-                        layer_idx=int(info["layer_idx"]),
-                        input_image=input_image,
-                        vggt_image=vggt_vis,
-                        video_grid_hw=video_grid_hw,
-                        video_tokens_per_frame=video_tpf,
-                        tag=vis_tag,
-                        spatial_latent_to_patch_attn=spatial_latent_to_patch,
-                        spatial_raw_tokens=spatial_raw_n,
+                    head_indices = (
+                        sorted(vis_cfg["vis_heads"])
+                        if vis_cfg["per_head"]
+                        else [None]
                     )
+                    for head_idx in head_indices:
+                        common_vis_kwargs = dict(
+                            attn_info=info,
+                            save_dir=step_dir,
+                            step_idx=step_idx,
+                            layer_idx=int(info["layer_idx"]),
+                            input_image=input_image,
+                            vggt_image=vggt_vis,
+                            video_grid_hw=video_grid_hw,
+                            video_tokens_per_frame=video_tpf,
+                            tag=vis_tag,
+                            head_idx=head_idx,
+                        )
+                        if vis_cfg["projection"] == "legacy":
+                            save_action_attention_visualizations(
+                                **common_vis_kwargs,
+                                spatial_latent_to_patch_attn=spatial_latent_to_patch,
+                                spatial_raw_tokens=spatial_raw_n,
+                                skip_image=vis_cfg["skip_image"],
+                            )
+                        else:
+                            save_attention_projection_v2(
+                                **common_vis_kwargs,
+                                spatial_latent_to_patch_attn=spatial_latent_to_patch,
+                                spatial_patch_size=int(self.vggt.aggregator.patch_size),
+                                skip_image=vis_cfg["skip_image"],
+                            )
                 self.mot.disable_record()
 
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)

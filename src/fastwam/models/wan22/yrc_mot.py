@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from typing import Dict, Optional
+import inspect
+from typing import Dict, List, Optional, Sequence, Set
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from einops import rearrange
 
 from .wan_video_dit import flash_attention, modulate, rope_apply
 from fastwam.utils.logging_config import get_logger
@@ -34,6 +37,14 @@ class MoT(nn.Module):
         self.num_heads = first_expert.num_heads
         self.attn_head_dim = first_expert.attn_head_dim
 
+        # Recording is strictly opt-in and leaves the normal FlashAttention path
+        # untouched. It is used by evaluation to obtain the actual softmax
+        # probabilities produced by this MoT branch.
+        self._record_enabled = False
+        self._record_layers: Optional[Set[int]] = None
+        self._attn_weights_buffer: List[dict] = []
+        self._vis_cache_meta: Dict[str, int] = {}
+
         for name in self.expert_order[1:]:
             expert = self.mixtures[name]
             if len(expert.blocks) != self.num_layers:
@@ -62,18 +73,18 @@ class MoT(nn.Module):
             "spatial": int(spatial_seq_len),
         }
 
-    def enable_record(self, layers=None) -> None:
-        """No-op on base MoT; real recording lives in attn-vis MoT variants."""
-        self._record_enabled = False
-        self._record_layers = None
+    def enable_record(self, layers: Optional[Sequence[int]] = None) -> None:
+        """Enable exact attention recording for selected layers during eval."""
+        self._record_enabled = True
+        self._record_layers = None if layers is None else {int(x) for x in layers}
         self._attn_weights_buffer = []
 
     def disable_record(self) -> None:
         self._record_enabled = False
         self._record_layers = None
 
-    def get_and_reset_attention_weights(self):
-        weights = getattr(self, "_attn_weights_buffer", [])
+    def get_and_reset_attention_weights(self) -> List[dict]:
+        weights = self._attn_weights_buffer
         self._attn_weights_buffer = []
         return weights
 
@@ -102,11 +113,50 @@ class MoT(nn.Module):
         k_cat: torch.Tensor,
         v_cat: torch.Tensor,
         attention_mask: torch.Tensor,
+        layer_idx: int = 0,
+        expert_order: Optional[List[str]] = None,
+        seq_lens: Optional[List[int]] = None,
+        query_mode: str = "joint",
+        key_expert_order: Optional[List[str]] = None,
+        key_seq_lens: Optional[List[int]] = None,
     ) -> torch.Tensor:
         attn_mask = attention_mask.to(device=q_cat.device)
+        should_record = (
+            self._record_enabled
+            and (not self.training)
+            and (self._record_layers is None or int(layer_idx) in self._record_layers)
+        )
 
         def _forward(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-            return flash_attention(q=q, k=k, v=v, num_heads=self.num_heads, ctx_mask=attn_mask)
+            if not should_record:
+                return flash_attention(q=q, k=k, v=v, num_heads=self.num_heads, ctx_mask=attn_mask)
+
+            q_h = rearrange(q, "b s (n d) -> b n s d", n=self.num_heads)
+            k_h = rearrange(k, "b s (n d) -> b n s d", n=self.num_heads)
+            v_h = rearrange(v, "b s (n d) -> b n s d", n=self.num_heads)
+            out = F.scaled_dot_product_attention(
+                q_h, k_h, v_h, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
+            )
+
+            scores = torch.einsum("bhqd,bhkd->bhqk", q_h, k_h) * (q_h.shape[-1] ** -0.5)
+            mask = attn_mask
+            while mask.ndim < 4:
+                mask = mask.unsqueeze(0)
+            scores = scores.masked_fill(~mask.bool(), float("-inf"))
+            weights = F.softmax(scores, dim=-1)
+            self._attn_weights_buffer.append(
+                {
+                    "attn_weights": weights.detach(),
+                    "attn_weights_avg": weights.mean(dim=1).detach(),
+                    "layer_idx": int(layer_idx),
+                    "expert_order": list(expert_order or self.expert_order),
+                    "seq_lens": list(seq_lens) if seq_lens is not None else None,
+                    "query_mode": str(query_mode),
+                    "key_expert_order": list(key_expert_order or expert_order or self.expert_order),
+                    "key_seq_lens": list(key_seq_lens or seq_lens) if (key_seq_lens or seq_lens) is not None else None,
+                }
+            )
+            return rearrange(out, "b n s d -> b s (n d)", n=self.num_heads)
 
         if self.mot_checkpoint_mixed_attn and self.training:
             return torch.utils.checkpoint.checkpoint(
@@ -117,6 +167,19 @@ class MoT(nn.Module):
                 use_reentrant=False,
             )
         return _forward(q_cat, k_cat, v_cat)
+
+    def _call_mixed_attention(self, **kwargs) -> torch.Tensor:
+        """Call base or experimental overrides with compatible metadata.
+
+        Several research MoT subclasses intentionally expose narrower
+        ``_mixed_attention`` signatures. Filter only for those subclasses so
+        adding recorder metadata here does not break existing experiments.
+        """
+        parameters = inspect.signature(self._mixed_attention).parameters.values()
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters):
+            return self._mixed_attention(**kwargs)
+        accepted = {p.name for p in parameters}
+        return self._mixed_attention(**{k: v for k, v in kwargs.items() if k in accepted})
 
     @staticmethod
     def _apply_expert_post_block(
@@ -341,11 +404,15 @@ class MoT(nn.Module):
                 t_mod=video_t_mod,
             )
             # Video prefill uses only video self-attention mask.
-            mixed = self._mixed_attention(
+            mixed = self._call_mixed_attention(
                 q_cat=q,
                 k_cat=k,
                 v_cat=v,
                 attention_mask=video_attention_mask,
+                layer_idx=layer_idx,
+                expert_order=["video"],
+                seq_lens=[int(video_tokens.shape[1])],
+                query_mode="video_prefill",
             )
             # Update video tokens for the next layer and persist current layer K/V.
             x = self._apply_post_with_optional_checkpoint(
@@ -448,11 +515,15 @@ class MoT(nn.Module):
             k_cat = torch.cat([video_io[1], spatial_io[1]], dim=1)
             v_cat = torch.cat([video_io[2], spatial_io[2]], dim=1)
 
-            mixed = self._mixed_attention(
+            mixed = self._call_mixed_attention(
                 q_cat=q_cat,
                 k_cat=k_cat,
                 v_cat=v_cat,
                 attention_mask=video_spatial_attention_mask,
+                layer_idx=layer_idx,
+                expert_order=["video", "spatial"],
+                seq_lens=[int(video_seq_len), int(spatial_seq_len)],
+                query_mode="video_spatial_prefill",
             )
 
             # --- Split and apply post blocks (like forward) ---
@@ -589,11 +660,35 @@ class MoT(nn.Module):
             # Mixed attention: action queries attend to cached video K/V plus current action K/V.
             k_cat = torch.cat([k_video, k_action], dim=1)
             v_cat = torch.cat([v_video, v_action], dim=1)
-            mixed = self._mixed_attention(
+            mixed = self._call_mixed_attention(
                 q_cat=q_action,
                 k_cat=k_cat,
                 v_cat=v_cat,
                 attention_mask=action_attention_mask,
+                layer_idx=layer_idx,
+                expert_order=["action"],
+                seq_lens=[action_seq_len],
+                query_mode="action_only",
+                key_expert_order=(
+                    ["video", "spatial", "action"]
+                    if int(self._vis_cache_meta.get("video", 0))
+                    + int(self._vis_cache_meta.get("spatial", 0))
+                    == int(video_seq_len)
+                    and int(self._vis_cache_meta.get("spatial", 0)) > 0
+                    else ["video", "action"]
+                ),
+                key_seq_lens=(
+                    [
+                        int(self._vis_cache_meta["video"]),
+                        int(self._vis_cache_meta["spatial"]),
+                        action_seq_len,
+                    ]
+                    if int(self._vis_cache_meta.get("video", 0))
+                    + int(self._vis_cache_meta.get("spatial", 0))
+                    == int(video_seq_len)
+                    and int(self._vis_cache_meta.get("spatial", 0)) > 0
+                    else [int(video_seq_len), action_seq_len]
+                ),
             )
             x = self._apply_post_with_optional_checkpoint(
                 block=block,
@@ -708,11 +803,17 @@ class MoT(nn.Module):
             # Mixed attention: action queries attend to cached video K/V plus current action K/V.
             k_cat = torch.cat([k_video, k_spatial, k_action], dim=1)
             v_cat = torch.cat([v_video, v_spatial, v_action], dim=1)
-            mixed = self._mixed_attention(
+            mixed = self._call_mixed_attention(
                 q_cat=q_action,
                 k_cat=k_cat,
                 v_cat=v_cat,
                 attention_mask=action_attention_mask,
+                layer_idx=layer_idx,
+                expert_order=["action"],
+                seq_lens=[action_seq_len],
+                query_mode="action_only",
+                key_expert_order=["video", "spatial", "action"],
+                key_seq_lens=[int(video_seq_len), int(spatial_seq_len), action_seq_len],
             )
             x = self._apply_post_with_optional_checkpoint(
                 block=block,
@@ -810,7 +911,16 @@ class MoT(nn.Module):
                     f"mask={attention_mask.shape[0]} vs tokens={total_seq}"
                 )
 
-            mixed = self._mixed_attention(q_cat=q_cat, k_cat=k_cat, v_cat=v_cat, attention_mask=attention_mask)
+            mixed = self._call_mixed_attention(
+                q_cat=q_cat,
+                k_cat=k_cat,
+                v_cat=v_cat,
+                attention_mask=attention_mask,
+                layer_idx=layer_idx,
+                expert_order=list(self.expert_order),
+                seq_lens=[int(x) for x in seq_lens],
+                query_mode="joint",
+            )
 
             start = 0
             for name, seq_len in zip(self.expert_order, seq_lens):

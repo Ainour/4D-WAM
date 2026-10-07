@@ -89,8 +89,10 @@ def extract_step_sensors(
         robot = getattr(task_env, "robot", None)
         if proprio is None and robot is not None:
             try:
-                left_js = list(robot.get_left_arm_jointState())
-                right_js = list(robot.get_right_arm_jointState())
+                left_reader = getattr(robot, "get_left_arm_real_jointState", None) or robot.get_left_arm_jointState
+                right_reader = getattr(robot, "get_right_arm_real_jointState", None) or robot.get_right_arm_jointState
+                left_js = list(left_reader())
+                right_js = list(right_reader())
                 proprio = _as_1d(left_js + right_js)
             except Exception:
                 pass
@@ -145,6 +147,7 @@ class _StepRow:
 @dataclass
 class TrajEpisodeRecorder:
     root: Path
+    sampling: str = field(default_factory=lambda: os.environ.get("FASTWAM_TRAJ_SAMPLING", "outcome_quota"), kw_only=True)
     target_succ: int = 30
     target_fail: int = 30
     task_name: str = "unknown"
@@ -153,6 +156,8 @@ class TrajEpisodeRecorder:
     kept_succ: int = 0
     kept_fail: int = 0
     _steps: List[_StepRow] = field(default_factory=list)
+    _inferences: List[Dict[str, Any]] = field(default_factory=list)
+    _eval_context: Dict[str, Any] = field(default_factory=dict)
     _episode_idx: int = 0
     _seed: Optional[int] = None
     _instruction: str = ""
@@ -162,6 +167,10 @@ class TrajEpisodeRecorder:
     _staging_dir: Optional[Path] = None
     _flushed: bool = False
 
+    def __post_init__(self) -> None:
+        if self.sampling not in {"full", "outcome_quota"}:
+            raise ValueError("FASTWAM_TRAJ_SAMPLING must be full or outcome_quota")
+
     @classmethod
     def from_env(cls, default_task: str = "unknown") -> Optional["TrajEpisodeRecorder"]:
         """FASTWAM_TRAJ_DIAG_DIR is the final dir (OSS). Writes go to NAS until flush."""
@@ -170,7 +179,7 @@ class TrajEpisodeRecorder:
             return None
         succ = int(os.environ.get("FASTWAM_TRAJ_COLLECT_SUCC", "30") or "0")
         fail = int(os.environ.get("FASTWAM_TRAJ_COLLECT_FAIL", "30") or "0")
-        if succ <= 0 and fail <= 0:
+        if succ <= 0 and fail <= 0 and os.environ.get("FASTWAM_TRAJ_SAMPLING") != "full":
             return None
         final = Path(final_raw)
         staging: Optional[Path] = None
@@ -234,9 +243,12 @@ class TrajEpisodeRecorder:
             src = staging / name
             dst = final / name
             if src.is_dir():
-                if dst.is_dir():
-                    shutil.rmtree(dst, ignore_errors=True)
-                shutil.copytree(src, dst)
+                # A later domain must not erase the previous domain's task tree.
+                # Refuse duplicate episodes and retain staging for manual recovery.
+                for episode in src.iterdir():
+                    if (dst / episode.name).exists():
+                        raise FileExistsError(f"Trajectory destination already exists: {dst / episode.name}; use a unique run root")
+                shutil.copytree(src, dst, dirs_exist_ok=True)
             elif src.is_file():
                 if name == "collect_manifest.jsonl" and dst.is_file():
                     with open(src, "r", encoding="utf-8") as f:
@@ -274,9 +286,11 @@ class TrajEpisodeRecorder:
 
     @property
     def active(self) -> bool:
-        return self._active and (self.target_succ > 0 or self.target_fail > 0)
+        return self._active and (self.sampling == "full" or self.target_succ > 0 or self.target_fail > 0)
 
     def quotas_met(self) -> bool:
+        if self.sampling == "full":
+            return False  # Never shorten the benchmark in full-population mode.
         if not self.active:
             return False
         ok_s = self.kept_succ >= self.target_succ if self.target_succ > 0 else True
@@ -291,11 +305,24 @@ class TrajEpisodeRecorder:
         task_name: Optional[str] = None,
     ) -> None:
         self._steps = []
+        self._inferences = []
+        self._eval_context = {}
         self._episode_idx = int(episode_idx)
         self._seed = seed
         self._instruction = str(instruction or "")
         if task_name:
             self.task_name = str(task_name)
+
+    def set_eval_context(self, *, seed: int, domain: str, instruction: str, step_limit: int) -> None:
+        """Called by the simulator after reset, using the actual accepted scene seed."""
+        self._seed = int(seed)
+        self._instruction = str(instruction)
+        self._eval_context = {"domain": str(domain), "step_limit": int(step_limit),
+                              "seed_source": "simulator", "sampling": self.sampling}
+
+    def record_inference(self, payload: Dict[str, Any]) -> None:
+        if self.active:
+            self._inferences.append(payload)
 
     def set_context(self, *, instruction: Optional[str] = None, task_name: Optional[str] = None) -> None:
         if instruction is not None:
@@ -353,7 +380,7 @@ class TrajEpisodeRecorder:
 
         need_s = self.kept_succ < self.target_succ if self.target_succ > 0 else False
         need_f = self.kept_fail < self.target_fail if self.target_fail > 0 else False
-        keep = (success and need_s) or ((not success) and need_f)
+        keep = self.sampling == "full" or (success and need_s) or ((not success) and need_f)
 
         label = "success" if success else "fail"
         ep = self._episode_idx
@@ -372,16 +399,17 @@ class TrajEpisodeRecorder:
             "target_succ": self.target_succ,
             "target_fail": self.target_fail,
             "traj_dir": None,
+            **self._eval_context,
         }
 
         if keep and n_steps > 0:
             out_dir = (
                 self.root
                 / self.task_name
-                / f"episode{ep:04d}_{label}_seed{int(seed)}"
+                / f"episode{ep:04d}_{self._eval_context.get('domain', 'unknown')}_{label}_seed{int(seed)}"
             )
             if out_dir.exists():
-                shutil.rmtree(out_dir, ignore_errors=True)
+                raise FileExistsError(f"Refusing to overwrite trajectory episode: {out_dir}")
             out_dir.mkdir(parents=True, exist_ok=True)
 
             payload = self._stack_steps()
@@ -397,11 +425,17 @@ class TrajEpisodeRecorder:
                 "ckpt": self.ckpt,
                 "policy_name": self.policy_name,
                 "keys": sorted(payload.keys()),
+                "schema_version": 2,
+                "sampling": self.sampling,
+                **self._eval_context,
             }
             if extra_meta:
                 meta.update(extra_meta)
             with open(out_dir / "meta.json", "w", encoding="utf-8") as f:
                 json.dump(meta, f, ensure_ascii=False, indent=2)
+            if self._inferences:
+                with open(out_dir / "mechanism.json", "w", encoding="utf-8") as f:
+                    json.dump(self._inferences, f, ensure_ascii=False)
 
             if success:
                 self.kept_succ += 1
@@ -435,6 +469,7 @@ class TrajEpisodeRecorder:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
         self._steps = []
+        self._inferences = []
         return self.quotas_met()
 
     def _stack_steps(self) -> Dict[str, np.ndarray]:

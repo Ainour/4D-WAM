@@ -387,6 +387,9 @@ def eval_policy(task_name,
 
         succ = False
         reset_func(model)
+        if hasattr(model, "set_eval_context"):
+            model.set_eval_context(seed=now_seed, domain=str(args["task_config"]),
+                                   instruction=str(instruction), step_limit=int(TASK_ENV.step_lim))
         while TASK_ENV.take_action_cnt < TASK_ENV.step_lim:
             need_obs = True
             if skip_get_obs_within_replan and hasattr(model, "should_request_observation"):
@@ -428,9 +431,10 @@ def eval_policy(task_name,
                 stop_collect = bool(model.report_episode_result(bool(succ)))
             except Exception as e:
                 print(f"[attn-collect] report_episode_result failed: {e}")
-        if stop_collect or (
+        allow_collection_stop = not hasattr(model, "allow_collection_early_stop") or model.allow_collection_early_stop()
+        if allow_collection_stop and (stop_collect or (
             hasattr(model, "attn_collection_complete") and model.attn_collection_complete()
-        ):
+        )):
             print(
                 "\033[96m[attn-collect] succ/fail quotas met — stopping eval early.\033[0m"
             )

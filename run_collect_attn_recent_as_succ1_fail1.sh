@@ -1,160 +1,145 @@
-#!/bin/bash
-# Attn vis for recently finished mix5 SR evals (AS route / bias / shared_k).
-# Per (model, task, clean_novideo): collect >=1 success + >=1 fail.
-# Layers: 0,14,29 (first / mid / last). No per-head. First replan only.
+#!/usr/bin/env bash
+# Collect one successful and one failed attention trajectory for every recent
+# completed model on the five RoboTwin mix5 tasks.
 #
-# Usage:
-#   bash run_collect_attn_recent_as_succ1_fail1.sh
-#   WAIT_GPU=0 MODELS="route" TASKS="hanging_mug" bash ...
-
+# The script is resumable at the model/task level: a pair whose manifest has
+# already reached both quotas is skipped. Two workers share GPU 0 by default;
+# override NUM_WORKERS=1 if another GPU job needs the memory.
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "${ROOT}"
 
-OSS_EVAL_ROOT="${OSS_EVAL_ROOT:-/mnt/data/oss/data/evaluate_results/robotwin}"
-WAIT_GPU="${WAIT_GPU:-1}"
-# Prefer OSS staging (NAS is near-full; do not use /tmp).
-export ROBOTWIN_ATTN_STAGING="${ROBOTWIN_ATTN_STAGING:-/mnt/data/oss/data/tmp/robotwin_attn_collect}"
-mkdir -p "${ROBOTWIN_ATTN_STAGING}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
 
 source /mnt/data/nas/yangrc/miniconda/etc/profile.d/conda.sh
 conda activate fastwam-eval-robotwin-fix-clone-vggt-omega
 
-export DIFFSYNTH_MODEL_BASE_PATH="${ROOT}/checkpoints"
-unset SAVE_VIDEO_DIR || true
-unset FASTWAM_ATTN_VIS_PER_HEAD FASTWAM_ATTN_VIS_HEADS || true
+RUN_ID=${RUN_ID:-$(date +%Y%m%d_%H%M%S)}
+GPU_ID=${GPU_ID:-0}
+NUM_WORKERS=${NUM_WORKERS:-2}
+MAX_EPISODES=${MAX_EPISODES:-20}
+TASK_CONFIG=${TASK_CONFIG:-demo_randomized}
+OUT_ROOT=${OUT_ROOT:-$ROOT/evaluate_results/robotwin/recent_models_attn_s1f1_$RUN_ID}
+ATTN_ROOT="$OUT_ROOT/attention"
+LOG_ROOT="$OUT_ROOT/logs"
+STATUS_FILE="$OUT_ROOT/status.tsv"
+mkdir -p "$ATTN_ROOT" "$LOG_ROOT"
 
-VGGT_OMEGA="/mnt/data/oss/data/model/vggt-omega/vggt_omega_1b_512.pt"
-CKPT_ROOT="/mnt/data/oss/data/ckpt/fastwam"
-LAT="${LAT:-128}"
-TARGET_SUCC="${TARGET_SUCC:-1}"
-TARGET_FAIL="${TARGET_FAIL:-1}"
-MAX_EPS="${MAX_EPS:-40}"
-TASK_CONFIGS="${TASK_CONFIGS:-demo_clean_novideo}"
-TASKS="${TASKS:-hanging_mug turn_switch open_microwave place_can_basket move_stapler_pad}"
-MODELS="${MODELS:-route bias shared_k}"
+export FASTWAM_ATTN_COLLECT_SUCC=1
+export FASTWAM_ATTN_COLLECT_FAIL=1
+export FASTWAM_ATTN_VIS_FIRST_REPLAN_ONLY=1
+export FASTWAM_ATTN_VIS_STEPS=0,9
+export FASTWAM_ATTN_VIS_LAYERS=0,14,29
+export ROBOTWIN_ATTN_STAGING=/mnt/data/nas/yangrc/tmp/robotwin_attn_vis
+export DIFFSYNTH_MODEL_BASE_PATH="$ROOT/checkpoints"
 
-# name|task_cfg|ckpt_dir|tag
-declare -A RUN_DIR TASK_CFG TAG_NAME
-RUN_DIR[route]="${CKPT_ROOT}/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_future_as_route/2026-09-23_04-30-38"
-RUN_DIR[bias]="${CKPT_ROOT}/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_future_as_bias/2026-09-21_17-45-58"
-RUN_DIR[shared_k]="${CKPT_ROOT}/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_future_as_shared_k/2026-09-21_17-36-08"
+TASKS=(
+  hanging_mug
+  move_stapler_pad
+  open_microwave
+  place_can_basket
+  turn_switch
+)
 
-TASK_CFG[route]="robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_future_as_route"
-TASK_CFG[bias]="robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_future_as_bias"
-TASK_CFG[shared_k]="robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_future_as_shared_k"
+# name|Hydra task config|checkpoint run directory|final checkpoint
+MODELS=(
+  "anticollapse|robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_future_anticollapse|/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_future_anticollapse/2026-09-28_21-53-58|step_290215.pt"
+  "prediction_level_fusion|robotwin_uncond_3cam_384_1e-4_select_yrc_prediction_level_fusion|/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_prediction_level_fusion/2026-10-02_11-10-52|step_118005.pt"
+  "common_private|robotwin_uncond_3cam_384_1e-4_select_yrc_common_private|/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_common_private/2026-10-02_11-30-58|step_118005.pt"
+  "cross_modal_prediction|robotwin_uncond_3cam_384_1e-4_select_yrc_cross_modal_prediction|/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_cross_modal_prediction/2026-10-02_14-51-02|step_118005.pt"
+  "disagreement_refinement|robotwin_uncond_3cam_384_1e-4_select_yrc_disagreement_refinement|/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_disagreement_refinement/2026-10-04_17-18-35|step_118005.pt"
+  "spatial_relations|robotwin_uncond_3cam_384_1e-4_select_yrc_spatial_relations|/mnt/data/oss/data/ckpt/fastwam/robotwin_uncond_3cam_384_1e-4_select_yrc_spatial_relations/2026-10-04_20-56-32|step_118005.pt"
+)
 
-TAG_NAME[route]="mix5_as_route_step118005"
-TAG_NAME[bias]="lowest16_as_bias_step118005"
-TAG_NAME[shared_k]="lowest16_as_shared_k_step118005"
+manifest_complete() {
+  local manifest=$1
+  [[ -s $manifest ]] || return 1
+  awk '
+    /"kept_succ": 1/ { s=1 }
+    /"kept_fail": 1/ { f=1 }
+    END { exit !(s && f) }
+  ' "$manifest"
+}
 
-LOG_DIR="${OSS_EVAL_ROOT}/_batch_logs"
-mkdir -p "${LOG_DIR}"
-BATCH_STAMP="$(date +%Y%m%d_%H%M%S)"
-BATCH_LOG="${LOG_DIR}/attn_collect_recent_as_s1f1_${BATCH_STAMP}.log"
+run_pair() {
+  local model_name=$1
+  local task_cfg=$2
+  local ckpt_dir=$3
+  local ckpt_file=$4
+  local task_name=$5
+  local pair_root="$ATTN_ROOT/$model_name/$task_name"
+  local manifest="$pair_root/collect_manifest.jsonl"
+  local log_file="$LOG_ROOT/${model_name}__${task_name}.log"
+  local tag="recent_attn_${model_name}_${task_name}_s1f1"
 
-wait_gpu() {
-  if [[ "${WAIT_GPU}" != "1" ]]; then
+  if manifest_complete "$manifest"; then
+    printf '%s\t%s\t%s\t%s\n' "$(date -Is)" "$model_name" "$task_name" skipped_complete >> "$STATUS_FILE"
     return 0
   fi
-  echo "[$(date)] waiting for GPU / future128 eval to finish..." | tee -a "${BATCH_LOG}"
-  while pgrep -f 'run_eval_lowest16_future_step290215_full16|run_robotwin_manager_yrc.py.*perceiver_future[^_]|eval_robotwin_single_yrc.py.*perceiver_future/' >/dev/null 2>&1 \
-     || pgrep -f 'eval_robotwin_single_yrc.py.*step_290215' >/dev/null 2>&1; do
-    sleep 60
-  done
-  # also require free VRAM roughly
-  local used
-  used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ' || echo 0)"
-  while [[ "${used}" -gt 2000 ]]; do
-    echo "[$(date)] GPU mem used=${used}MiB; sleep..." | tee -a "${BATCH_LOG}"
-    sleep 60
-    used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ' || echo 0)"
-  done
-  echo "[$(date)] GPU free; starting attn collect" | tee -a "${BATCH_LOG}"
-}
 
-setup_vis_env() {
-  local VIS_ROOT="$1"
-  export FASTWAM_ATTN_VIS_DIR="${VIS_ROOT}"
-  export FASTWAM_ATTN_VIS_STEPS="${FASTWAM_ATTN_VIS_STEPS:-0}"
-  export FASTWAM_ATTN_VIS_LAYERS="${FASTWAM_ATTN_VIS_LAYERS:-0,14,29}"
-  export FASTWAM_ATTN_VIS_PER_HEAD=0
-  unset FASTWAM_ATTN_VIS_HEADS || true
-  export FASTWAM_ATTN_VIS_SKIP_IMAGE="${FASTWAM_ATTN_VIS_SKIP_IMAGE:-0}"
-  export FASTWAM_ATTN_VIS_FIRST_REPLAN_ONLY=1
-  unset FASTWAM_ATTN_VIS_MAX_CALLS || true
-  export FASTWAM_ATTN_COLLECT_SUCC="${TARGET_SUCC}"
-  export FASTWAM_ATTN_COLLECT_FAIL="${TARGET_FAIL}"
-  unset FASTWAM_ATTN_COLLECT_ANY || true
-}
+  mkdir -p "$pair_root"
+  printf '%s\t%s\t%s\t%s\n' "$(date -Is)" "$model_name" "$task_name" running >> "$STATUS_FILE"
+  (
+    export FASTWAM_ATTN_VIS_DIR="$pair_root"
+    python experiments/robotwin/eval_robotwin_single_yrc.py \
+      "task=$task_cfg" \
+      "ckpt=$ckpt_dir/checkpoints/weights/$ckpt_file" \
+      "gpu_id=$GPU_ID" \
+      seed=42 \
+      "EVALUATION.task_name=$task_name" \
+      "EVALUATION.task_config=$TASK_CONFIG" \
+      "EVALUATION.eval_num_episodes=$MAX_EPISODES" \
+      "EVALUATION.dataset_stats_path=$ckpt_dir/dataset_stats.json" \
+      EVALUATION.policy_name=fastwam_policy_yrc \
+      EVALUATION.replan_steps=24 \
+      "+EVALUATION.ckpt_tag=$tag" \
+      "model.vggt_pretrained_path=/mnt/data/oss/data/model/vggt-omega/vggt_omega_1b_512.pt"
+  ) > "$log_file" 2>&1
+  local rc=$?
 
-run_one() {
-  local MODE="$1"
-  local TASK="$2"
-  local TASK_CONFIG="$3"
-  local RUN="${RUN_DIR[$MODE]}"
-  local CKPT="${RUN}/checkpoints/weights/step_118005.pt"
-  local STATS="${RUN}/dataset_stats.json"
-  local CFG="${TASK_CFG[$MODE]}"
-  local TAG="${TAG_NAME[$MODE]}"
-  local STAMP
-  STAMP="$(date +%Y%m%d_%H%M%S)"
-  local VIS_ROOT="${OSS_EVAL_ROOT}/attn_collect_${TAG}_s1f1_${TASK}_${TASK_CONFIG}_${STAMP}"
-  local MAIN_LOG="${LOG_DIR}/attn_collect_${TAG}_s1f1_${TASK}_${TASK_CONFIG}_${STAMP}.log"
-
-  if [[ ! -f "${CKPT}" ]]; then
-    echo "SKIP missing ckpt ${CKPT}" | tee -a "${BATCH_LOG}"
-    return 0
+  if [[ $rc -ne 0 ]]; then
+    printf '%s\t%s\t%s\tfailed_rc_%d\n' "$(date -Is)" "$model_name" "$task_name" "$rc" >> "$STATUS_FILE"
+    return "$rc"
   fi
-  mkdir -p "${VIS_ROOT}"
-  setup_vis_env "${VIS_ROOT}"
-
-  {
-    echo "===== START mode=${MODE} tag=${TAG} task=${TASK} ${TASK_CONFIG} $(date) ====="
-    echo "CKPT=${CKPT}"
-    echo "VIS_ROOT=${VIS_ROOT}"
-    echo "layers=${FASTWAM_ATTN_VIS_LAYERS} steps=${FASTWAM_ATTN_VIS_STEPS} per_head=0 first_replan_only=1"
-    echo "targets succ>=${TARGET_SUCC} fail>=${TARGET_FAIL} lat=${LAT}"
-  } | tee -a "${MAIN_LOG}" "${BATCH_LOG}"
-
-  python experiments/robotwin/eval_robotwin_single_yrc.py \
-    task="${CFG}" \
-    ckpt="${CKPT}" \
-    gpu_id=0 \
-    EVALUATION.task_name="${TASK}" \
-    EVALUATION.task_config="${TASK_CONFIG}" \
-    EVALUATION.dataset_stats_path="${STATS}" \
-    EVALUATION.policy_name=fastwam_policy_yrc \
-    EVALUATION.eval_num_episodes="${MAX_EPS}" \
-    EVALUATION.output_dir="${OSS_EVAL_ROOT}/${TAG}_attn_s1f1/${STAMP}" \
-    +EVALUATION.ckpt_tag="${TAG}_attn_s1f1" \
-    +EVALUATION.results_root="${OSS_EVAL_ROOT}" \
-    model.vggt_pretrained_path="${VGGT_OMEGA}" \
-    model.spatial_perceiver_num_latents="${LAT}" \
-    2>&1 | tee -a "${MAIN_LOG}" "${BATCH_LOG}"
-
-  echo "===== DONE ${TAG} ${TASK} ${TASK_CONFIG} $(date) =====" | tee -a "${MAIN_LOG}" "${BATCH_LOG}"
-  ls -d "${VIS_ROOT}"/infer_action_*_success "${VIS_ROOT}"/infer_action_*_fail 2>/dev/null \
-    | tee -a "${MAIN_LOG}" "${BATCH_LOG}" || true
+  if manifest_complete "$manifest"; then
+    printf '%s\t%s\t%s\tcomplete\n' "$(date -Is)" "$model_name" "$task_name" >> "$STATUS_FILE"
+  else
+    printf '%s\t%s\t%s\tquota_incomplete_after_%d\n' "$(date -Is)" "$model_name" "$task_name" "$MAX_EPISODES" >> "$STATUS_FILE"
+  fi
 }
 
-{
-  echo "===== BATCH recent AS attn s1f1 ${BATCH_STAMP} ====="
-  echo "MODELS=${MODELS}"
-  echo "TASKS=${TASKS}"
-  echo "TASK_CONFIGS=${TASK_CONFIGS}"
-  echo "layers=0,14,29 per_head=0 succ/fail=${TARGET_SUCC}/${TARGET_FAIL}"
-} | tee -a "${BATCH_LOG}"
-
-wait_gpu
-
-for MODE in ${MODELS}; do
-  for TASK in ${TASKS}; do
-    for TC in ${TASK_CONFIGS}; do
-      run_one "${MODE}" "${TASK}" "${TC}"
+worker() {
+  local worker_id=$1
+  local idx=0
+  local spec model_name task_cfg ckpt_dir ckpt_file task_name
+  for spec in "${MODELS[@]}"; do
+    if (( idx % NUM_WORKERS != worker_id )); then
+      idx=$((idx + 1))
+      continue
+    fi
+    IFS='|' read -r model_name task_cfg ckpt_dir ckpt_file <<< "$spec"
+    for task_name in "${TASKS[@]}"; do
+      # Keep the queue moving if one pair fails; its status/log preserve the error.
+      run_pair "$model_name" "$task_cfg" "$ckpt_dir" "$ckpt_file" "$task_name" || true
     done
+    idx=$((idx + 1))
   done
+}
+
+printf 'timestamp\tmodel\ttask\tstatus\n' > "$STATUS_FILE"
+printf 'run_id=%s workers=%s max_episodes=%s task_config=%s\n' \
+  "$RUN_ID" "$NUM_WORKERS" "$MAX_EPISODES" "$TASK_CONFIG"
+printf 'output=%s\n' "$OUT_ROOT"
+
+pids=()
+for ((worker_id=0; worker_id<NUM_WORKERS; worker_id++)); do
+  worker "$worker_id" &
+  pids+=("$!")
 done
 
-echo "===== BATCH ALL DONE $(date) =====" | tee -a "${BATCH_LOG}"
-echo "batch_log=${BATCH_LOG}"
+rc=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || rc=1
+done
+
+printf 'collection workers finished; status=%s\n' "$STATUS_FILE"
+exit "$rc"
