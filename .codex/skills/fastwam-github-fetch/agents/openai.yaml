@@ -1,0 +1,4 @@
+interface:
+  display_name: "FastWAM 从 GitHub 取代码"
+  short_description: "在环境已配置好的机器上从 Ainour/4D-WAM 获取正确代码并校验，不安装依赖、不跑训练"
+  default_prompt: "使用 $fastwam-github-fetch 从 GitHub 获取正确版本的 FastWAM 代码，处理旧 origin 并校验关键文件。"
