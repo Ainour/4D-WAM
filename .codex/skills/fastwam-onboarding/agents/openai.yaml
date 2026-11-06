@@ -1,0 +1,4 @@
+interface:
+  display_name: "FastWAM 新服务器接入"
+  short_description: "外部入口：教新服务器上的 agent 从 GitHub 获取 FastWAM 代码和 fastwam-github-fetch skill"
+  default_prompt: "使用 $fastwam-onboarding 在新服务器上从 GitHub 的 codex-skills 分支获取 FastWAM 正确代码和后续 skill。"
