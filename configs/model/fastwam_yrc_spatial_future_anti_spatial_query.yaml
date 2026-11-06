@@ -1,0 +1,15 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse_grid_pool_future_anti
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_spatial_readout_factories.create_spatial_query
+
+sr_layers: [6, 7, 8, 11, 12]
+sr_video_grid_hw: [12, 10]
+sr_head_grid_hw: [8, 10]
+sr_query_rank: 16
+# Prior settings are inactive in this independent query-only variant.
+sr_prior_smoothing: 0.05
+sr_prior_max_strength: 1.0
+sr_detach_video_prior: true
+sr_collect_diagnostics: true

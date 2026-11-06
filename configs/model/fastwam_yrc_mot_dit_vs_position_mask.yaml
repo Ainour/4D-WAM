@@ -1,0 +1,17 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse_grid_pool_future_anti
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_vs_position_factories.create_vs_position_mask
+
+# Head camera occupies the full-width top 8x10 of the first-frame 12x10 grid.
+vsp_video_grid_hw: [12, 10]
+vsp_head_grid_hw: [8, 10]
+# null selects every MoT layer. Override with an explicit zero-based list.
+vsp_layers: null
+vsp_video_from_spatial: true
+vsp_spatial_from_video: true
+# Mask variant has no gate; this must remain zero.
+vsp_gate_init: 0.0
+# Logs per-layer selected-row statistics; disable to remove diagnostic overhead.
+vsp_collect_diagnostics: true

@@ -1,0 +1,20 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse_grid_pool_future_anti
+  - _self_
+
+_target_: fastwam.runtime.create_yrc_fastwam_vggt_mot_dit_perceiver_future_vs_key_alignment
+
+# Direct row-major correspondence: top 8x10 head-video grid <-> 8x10 GridPool.
+# The implementation reuses native MoT keys and adds no cross-modal projection.
+vska_video_grid_hw: [12, 10]
+vska_head_grid_hw: [8, 10]
+vska_layers: [25, 26, 27, 29]
+
+# Soft local 2-D target and symmetric correspondence objective.
+vska_temperature: 0.1
+vska_target_sigma: 0.75
+vska_loss_weight: 0.01
+vska_detach_video_key: true
+
+# Per-layer/per-head gate. Zero is an exact functional baseline warm start.
+vska_gate_init: 0.0

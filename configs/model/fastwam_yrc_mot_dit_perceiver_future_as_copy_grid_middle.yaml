@@ -1,0 +1,10 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid
+  - _self_
+
+_target_: fastwam.runtime.create_yrc_fastwam_vggt_mot_dit_perceiver_future_as_copy_grid_middle
+
+# Only the baseline anticollapse video-active layers copy head-video's 8x10
+# conditional distribution. All other layers keep their native A->S attention.
+as_copy_middle_layers: [6, 7, 8, 11, 12]
+as_copy_scale: 1.0

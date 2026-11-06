@@ -585,9 +585,18 @@ def _instantiate_yrc_fastwam(
         "loss_lambda_spatial_future": float(loss.get("lambda_spatial_future", 1.0)),
         "loss_lambda_spatial_diversity": float(loss.get("lambda_spatial_diversity", 0.0)),
         "loss_lambda_spatial_variance": float(loss.get("lambda_spatial_variance", 0.0)),
+        "loss_lambda_spatial_future_diversity": float(
+            loss.get("lambda_spatial_future_diversity", 0.0)
+        ),
+        "loss_lambda_spatial_future_variance": float(
+            loss.get("lambda_spatial_future_variance", 0.0)
+        ),
         "detach_spatial_future_gt": bool(loss.get("detach_spatial_future_gt", False)),
         "use_spatial_future_cosine": bool(loss.get("use_spatial_future_cosine", True)),
         "spatial_variance_target": float(loss.get("spatial_variance_target", 1.0)),
+        "spatial_future_variance_target": float(
+            loss.get("spatial_future_variance_target", 1.0)
+        ),
         "loss_lambda_vision_query": float(loss.get("lambda_vision_query", 0.5)),
         "loss_lambda_action_diversity": float(loss.get("lambda_action_diversity", 0.1)),
         "loss_lambda_as_align": float(loss.get("lambda_as_align", 0.1)),
@@ -1132,6 +1141,132 @@ def create_yrc_fastwam_vggt_mot_dit_perceiver_future_anticollapse(
     )
 
 
+def create_yrc_fastwam_vggt_mot_dit_perceiver_future_anticollapse_grid_pool(
+    model_id: str,
+    tokenizer_model_id: str,
+    video_dit_config,
+    tokenizer_max_len: int = 512,
+    load_text_encoder: bool = True,
+    proprio_dim: int | None = None,
+    action_dit_config=None,
+    action_dit_pretrained_path: str | None = None,
+    skip_dit_load_from_pretrain: bool = False,
+    video_scheduler=None,
+    action_scheduler=None,
+    spatial_scheduler=None,
+    loss=None,
+    mot_checkpoint_mixed_attn: bool = True,
+    redirect_common_files: bool = True,
+    model_dtype: torch.dtype = torch.bfloat16,
+    device: str = "cuda",
+    vggt_pretrained_path: str | None = None,
+    spatial_dit_config=None,
+    spatial_perceiver_num_latents: int = 80,
+    spatial_perceiver_depth: int = 6,
+    spatial_perceiver_heads: int = 8,
+    spatial_perceiver_dim_head: int = 64,
+    spatial_perceiver_pretrained_path: str | None = None,
+    spatial_pool_input_hw=(24, 32),
+    spatial_pool_output_hw=(8, 10),
+    spatial_pool_use_norm: bool = True,
+):
+    """Original future anti-collapse with fixed 2-D raw-Omega pooling."""
+    return _create_yrc_mot_dit_variant(
+        "yrc_fastwam_vggt_mot_dit_perceiver_future_anticollapse_grid_pool",
+        class_name="FastWAMFutureAntiCollapseGridPool",
+        model_id=model_id,
+        tokenizer_model_id=tokenizer_model_id,
+        video_dit_config=video_dit_config,
+        tokenizer_max_len=tokenizer_max_len,
+        load_text_encoder=load_text_encoder,
+        proprio_dim=proprio_dim,
+        action_dit_config=action_dit_config,
+        action_dit_pretrained_path=action_dit_pretrained_path,
+        skip_dit_load_from_pretrain=skip_dit_load_from_pretrain,
+        video_scheduler=video_scheduler,
+        action_scheduler=action_scheduler,
+        spatial_scheduler=spatial_scheduler,
+        loss=loss,
+        mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
+        redirect_common_files=redirect_common_files,
+        model_dtype=model_dtype,
+        device=device,
+        vggt_pretrained_path=vggt_pretrained_path,
+        spatial_dit_config=spatial_dit_config,
+        spatial_perceiver_num_latents=int(spatial_perceiver_num_latents),
+        spatial_perceiver_depth=int(spatial_perceiver_depth),
+        spatial_perceiver_heads=int(spatial_perceiver_heads),
+        spatial_perceiver_dim_head=int(spatial_perceiver_dim_head),
+        spatial_perceiver_pretrained_path=spatial_perceiver_pretrained_path,
+        spatial_pool_input_hw=tuple(int(v) for v in spatial_pool_input_hw),
+        spatial_pool_output_hw=tuple(int(v) for v in spatial_pool_output_hw),
+        spatial_pool_use_norm=bool(spatial_pool_use_norm),
+    )
+
+
+def create_yrc_fastwam_vggt_mot_dit_perceiver_future_anticollapse_grid_pool_future_anti(
+    model_id: str,
+    tokenizer_model_id: str,
+    video_dit_config,
+    tokenizer_max_len: int = 512,
+    load_text_encoder: bool = True,
+    proprio_dim: int | None = None,
+    action_dit_config=None,
+    action_dit_pretrained_path: str | None = None,
+    skip_dit_load_from_pretrain: bool = False,
+    video_scheduler=None,
+    action_scheduler=None,
+    spatial_scheduler=None,
+    loss=None,
+    mot_checkpoint_mixed_attn: bool = True,
+    redirect_common_files: bool = True,
+    model_dtype: torch.dtype = torch.bfloat16,
+    device: str = "cuda",
+    vggt_pretrained_path: str | None = None,
+    spatial_dit_config=None,
+    spatial_perceiver_num_latents: int = 80,
+    spatial_perceiver_depth: int = 6,
+    spatial_perceiver_heads: int = 8,
+    spatial_perceiver_dim_head: int = 64,
+    spatial_perceiver_pretrained_path: str | None = None,
+    spatial_pool_input_hw=(24, 32),
+    spatial_pool_output_hw=(8, 10),
+    spatial_pool_use_norm: bool = True,
+):
+    """GridPool future model with anti-collapse on predicted clean future tokens."""
+    return _create_yrc_mot_dit_variant(
+        "yrc_fastwam_vggt_mot_dit_perceiver_future_anticollapse_grid_pool_future_anti",
+        class_name="FastWAMFutureAntiCollapseGridPoolFutureAnti",
+        model_id=model_id,
+        tokenizer_model_id=tokenizer_model_id,
+        video_dit_config=video_dit_config,
+        tokenizer_max_len=tokenizer_max_len,
+        load_text_encoder=load_text_encoder,
+        proprio_dim=proprio_dim,
+        action_dit_config=action_dit_config,
+        action_dit_pretrained_path=action_dit_pretrained_path,
+        skip_dit_load_from_pretrain=skip_dit_load_from_pretrain,
+        video_scheduler=video_scheduler,
+        action_scheduler=action_scheduler,
+        spatial_scheduler=spatial_scheduler,
+        loss=loss,
+        mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
+        redirect_common_files=redirect_common_files,
+        model_dtype=model_dtype,
+        device=device,
+        vggt_pretrained_path=vggt_pretrained_path,
+        spatial_dit_config=spatial_dit_config,
+        spatial_perceiver_num_latents=int(spatial_perceiver_num_latents),
+        spatial_perceiver_depth=int(spatial_perceiver_depth),
+        spatial_perceiver_heads=int(spatial_perceiver_heads),
+        spatial_perceiver_dim_head=int(spatial_perceiver_dim_head),
+        spatial_perceiver_pretrained_path=spatial_perceiver_pretrained_path,
+        spatial_pool_input_hw=tuple(int(v) for v in spatial_pool_input_hw),
+        spatial_pool_output_hw=tuple(int(v) for v in spatial_pool_output_hw),
+        spatial_pool_use_norm=bool(spatial_pool_use_norm),
+    )
+
+
 def create_yrc_fastwam_vggt_mot_dit_perceiver_future_spotlight(
     model_id: str,
     tokenizer_model_id: str,
@@ -1627,6 +1762,205 @@ def create_yrc_fastwam_vggt_mot_dit_perceiver_future_as_route(
     )
 
 
+def _create_yrc_fastwam_future_as_copy(
+    *,
+    module_name: str,
+    class_name: str,
+    copy_mode: str,
+    model_id: str,
+    tokenizer_model_id: str,
+    video_dit_config,
+    tokenizer_max_len: int,
+    load_text_encoder: bool,
+    proprio_dim: int | None,
+    action_dit_config,
+    action_dit_pretrained_path: str | None,
+    skip_dit_load_from_pretrain: bool,
+    video_scheduler,
+    action_scheduler,
+    spatial_scheduler,
+    loss,
+    mot_checkpoint_mixed_attn: bool,
+    redirect_common_files: bool,
+    model_dtype: torch.dtype,
+    device: str,
+    vggt_pretrained_path: str | None,
+    spatial_dit_config,
+    spatial_perceiver_num_latents: int,
+    spatial_perceiver_depth: int,
+    spatial_perceiver_heads: int,
+    spatial_perceiver_dim_head: int,
+    spatial_perceiver_pretrained_path: str | None,
+    as_copy_video_grid_hw,
+    as_copy_head_grid_hw,
+    as_copy_omega_grid_hw,
+    as_copy_grid_output_hw,
+    as_copy_scale: float,
+    as_copy_middle_layers=None,
+):
+    extra_copy_kwargs = {}
+    if as_copy_middle_layers is not None:
+        extra_copy_kwargs["as_copy_middle_layers"] = tuple(
+            int(layer) for layer in as_copy_middle_layers
+        )
+    return _create_yrc_mot_dit_variant(
+        module_name,
+        class_name=class_name,
+        model_id=model_id,
+        tokenizer_model_id=tokenizer_model_id,
+        video_dit_config=video_dit_config,
+        tokenizer_max_len=tokenizer_max_len,
+        load_text_encoder=load_text_encoder,
+        proprio_dim=proprio_dim,
+        action_dit_config=action_dit_config,
+        action_dit_pretrained_path=action_dit_pretrained_path,
+        skip_dit_load_from_pretrain=skip_dit_load_from_pretrain,
+        video_scheduler=video_scheduler,
+        action_scheduler=action_scheduler,
+        spatial_scheduler=spatial_scheduler,
+        loss=loss,
+        mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
+        redirect_common_files=redirect_common_files,
+        model_dtype=model_dtype,
+        device=device,
+        vggt_pretrained_path=vggt_pretrained_path,
+        spatial_dit_config=spatial_dit_config,
+        spatial_perceiver_num_latents=int(spatial_perceiver_num_latents),
+        spatial_perceiver_depth=int(spatial_perceiver_depth),
+        spatial_perceiver_heads=int(spatial_perceiver_heads),
+        spatial_perceiver_dim_head=int(spatial_perceiver_dim_head),
+        spatial_perceiver_pretrained_path=spatial_perceiver_pretrained_path,
+        as_copy_mode=copy_mode,
+        as_copy_video_grid_hw=tuple(int(v) for v in as_copy_video_grid_hw),
+        as_copy_head_grid_hw=tuple(int(v) for v in as_copy_head_grid_hw),
+        as_copy_omega_grid_hw=tuple(int(v) for v in as_copy_omega_grid_hw),
+        as_copy_grid_output_hw=tuple(int(v) for v in as_copy_grid_output_hw),
+        as_copy_scale=float(as_copy_scale),
+        **extra_copy_kwargs,
+    )
+
+
+def create_yrc_fastwam_vggt_mot_dit_perceiver_future_as_copy_perceiver(
+    model_id: str,
+    tokenizer_model_id: str,
+    video_dit_config,
+    tokenizer_max_len: int = 512,
+    load_text_encoder: bool = True,
+    proprio_dim: int | None = None,
+    action_dit_config=None,
+    action_dit_pretrained_path: str | None = None,
+    skip_dit_load_from_pretrain: bool = False,
+    video_scheduler=None,
+    action_scheduler=None,
+    spatial_scheduler=None,
+    loss=None,
+    mot_checkpoint_mixed_attn: bool = True,
+    redirect_common_files: bool = True,
+    model_dtype: torch.dtype = torch.bfloat16,
+    device: str = "cuda",
+    vggt_pretrained_path: str | None = None,
+    spatial_dit_config=None,
+    spatial_perceiver_num_latents: int = 128,
+    spatial_perceiver_depth: int = 6,
+    spatial_perceiver_heads: int = 8,
+    spatial_perceiver_dim_head: int = 64,
+    spatial_perceiver_pretrained_path: str | None = None,
+    as_copy_video_grid_hw=(12, 10),
+    as_copy_head_grid_hw=(8, 10),
+    as_copy_omega_grid_hw=(24, 32),
+    as_copy_grid_output_hw=(8, 10),
+    as_copy_scale: float = 1.0,
+):
+    """Copy real joint-softmax A->head-video weights to Perceiver values."""
+    return _create_yrc_fastwam_future_as_copy(
+        module_name="yrc_fastwam_vggt_mot_dit_perceiver_future_as_copy_perceiver",
+        class_name="FastWAMFutureASCopyPerceiver",
+        copy_mode="perceiver",
+        **locals(),
+    )
+
+
+def create_yrc_fastwam_vggt_mot_dit_perceiver_future_as_copy_grid(
+    model_id: str,
+    tokenizer_model_id: str,
+    video_dit_config,
+    tokenizer_max_len: int = 512,
+    load_text_encoder: bool = True,
+    proprio_dim: int | None = None,
+    action_dit_config=None,
+    action_dit_pretrained_path: str | None = None,
+    skip_dit_load_from_pretrain: bool = False,
+    video_scheduler=None,
+    action_scheduler=None,
+    spatial_scheduler=None,
+    loss=None,
+    mot_checkpoint_mixed_attn: bool = True,
+    redirect_common_files: bool = True,
+    model_dtype: torch.dtype = torch.bfloat16,
+    device: str = "cuda",
+    vggt_pretrained_path: str | None = None,
+    spatial_dit_config=None,
+    spatial_perceiver_num_latents: int = 128,
+    spatial_perceiver_depth: int = 6,
+    spatial_perceiver_heads: int = 8,
+    spatial_perceiver_dim_head: int = 64,
+    spatial_perceiver_pretrained_path: str | None = None,
+    as_copy_video_grid_hw=(12, 10),
+    as_copy_head_grid_hw=(8, 10),
+    as_copy_omega_grid_hw=(24, 32),
+    as_copy_grid_output_hw=(8, 10),
+    as_copy_scale: float = 1.0,
+):
+    """Copy real joint-softmax A->head-video weights to pooled Omega values."""
+    return _create_yrc_fastwam_future_as_copy(
+        module_name="yrc_fastwam_vggt_mot_dit_perceiver_future_as_copy_grid",
+        class_name="FastWAMFutureASCopyGrid",
+        copy_mode="grid",
+        **locals(),
+    )
+
+
+def create_yrc_fastwam_vggt_mot_dit_perceiver_future_as_copy_grid_middle(
+    model_id: str,
+    tokenizer_model_id: str,
+    video_dit_config,
+    tokenizer_max_len: int = 512,
+    load_text_encoder: bool = True,
+    proprio_dim: int | None = None,
+    action_dit_config=None,
+    action_dit_pretrained_path: str | None = None,
+    skip_dit_load_from_pretrain: bool = False,
+    video_scheduler=None,
+    action_scheduler=None,
+    spatial_scheduler=None,
+    loss=None,
+    mot_checkpoint_mixed_attn: bool = True,
+    redirect_common_files: bool = True,
+    model_dtype: torch.dtype = torch.bfloat16,
+    device: str = "cuda",
+    vggt_pretrained_path: str | None = None,
+    spatial_dit_config=None,
+    spatial_perceiver_num_latents: int = 80,
+    spatial_perceiver_depth: int = 6,
+    spatial_perceiver_heads: int = 8,
+    spatial_perceiver_dim_head: int = 64,
+    spatial_perceiver_pretrained_path: str | None = None,
+    as_copy_video_grid_hw=(12, 10),
+    as_copy_head_grid_hw=(8, 10),
+    as_copy_omega_grid_hw=(24, 32),
+    as_copy_grid_output_hw=(8, 10),
+    as_copy_scale: float = 1.0,
+    as_copy_middle_layers=(6, 7, 8, 11, 12),
+):
+    """Copy head-video A->V distribution to A->S only in middle layers."""
+    return _create_yrc_fastwam_future_as_copy(
+        module_name="yrc_fastwam_vggt_mot_dit_perceiver_future_as_copy_grid_middle",
+        class_name="FastWAMFutureASCopyGridMiddle",
+        copy_mode="grid",
+        **locals(),
+    )
+
+
 def create_yrc_fastwam_vggt_mot_dit_perceiver_future_as_fuse(
     model_id: str,
     tokenizer_model_id: str,
@@ -1882,6 +2216,35 @@ def create_yrc_fastwam_vggt_mot_dit_perceiver_future_complementary_omega_sidecar
         sidecar_enable_video_right=bool(sidecar_enable_video_right),
         sidecar_enable_omega=bool(sidecar_enable_omega),
         sidecar_enable_common=bool(sidecar_enable_common),
+    )
+
+
+def create_yrc_fastwam_vggt_mot_dit_perceiver_future_video_guided_raw_omega_sidecar(
+    **kwargs,
+):
+    """Future/Perceiver model plus A->head-video-guided raw Omega values."""
+    return _create_yrc_mot_dit_variant(
+        "yrc_fastwam_vggt_mot_dit_perceiver_future_video_guided_raw_omega_sidecar",
+        class_name="FastWAMFutureVideoGuidedRawOmegaSidecar",
+        **kwargs,
+    )
+
+
+def create_yrc_fastwam_vggt_mot_dit_video_guided_raw_omega_direct(**kwargs):
+    """Video/action-only model with no spatial expert, Perceiver, or future target."""
+    return _create_yrc_mot_dit_variant(
+        "yrc_fastwam_vggt_mot_dit_video_guided_raw_omega_direct",
+        class_name="FastWAMVideoGuidedRawOmegaDirect",
+        **kwargs,
+    )
+
+
+def create_yrc_fastwam_vggt_mot_dit_perceiver_future_vs_key_alignment(**kwargs):
+    """GridPool FutureAnti with direct same-position Video/Spatial key alignment."""
+    return _create_yrc_mot_dit_variant(
+        "yrc_fastwam_vggt_mot_dit_perceiver_future_vs_key_alignment",
+        class_name="FastWAMFutureVSKeyAlignment",
+        **kwargs,
     )
 
 
@@ -2640,7 +3003,8 @@ def run_training(cfg: DictConfig):
     model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
     train_ds, val_ds = build_datasets(cfg.data)
 
-    trainer = Wan22Trainer(
+    trainer_class = getattr(model, "training_trainer_class", Wan22Trainer)
+    trainer = trainer_class(
         cfg=cfg,
         model=model,
         train_dataset=train_ds,

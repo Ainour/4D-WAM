@@ -572,7 +572,7 @@ class Robot:
         global_trans_matrix = self.left_global_trans_matrix
         pose.p = pose.p - self.left_entity_origion_pose.p
         pose.p = t3d.quaternions.quat2mat(self.left_entity_origion_pose.q).T @ pose.p
-        return (pose.p.tolist() + t3d.quaternions.mat2quat(
+        return (pose.p.tolist() + self._mat2quat(
             t3d.quaternions.quat2mat(self.left_entity_origion_pose.q).T @ t3d.quaternions.quat2mat(pose.q)
             @ global_trans_matrix).tolist())
 
@@ -581,9 +581,30 @@ class Robot:
         global_trans_matrix = self.right_global_trans_matrix
         pose.p = pose.p - self.right_entity_origion_pose.p
         pose.p = t3d.quaternions.quat2mat(self.right_entity_origion_pose.q).T @ pose.p
-        return (pose.p.tolist() + t3d.quaternions.mat2quat(
+        return (pose.p.tolist() + self._mat2quat(
             t3d.quaternions.quat2mat(self.right_entity_origion_pose.q).T @ t3d.quaternions.quat2mat(pose.q)
             @ global_trans_matrix).tolist())
+
+    def _mat2quat(self, rot):
+        """Quaternion from a rotation matrix.
+
+        transforms3d uses np.linalg.eigh, which raises LinAlgError both for a
+        non-finite matrix and for an occasional OpenBLAS failure on a valid
+        3x3. Orthonormalize and retry once. A non-finite pose is still an error.
+        """
+        rot = np.asarray(rot, dtype=np.float64)
+        if rot.shape != (3, 3) or not np.isfinite(rot).all():
+            raise np.linalg.LinAlgError(f"non-finite end-effector rotation:\n{rot}")
+        try:
+            return t3d.quaternions.mat2quat(rot)
+        except np.linalg.LinAlgError:
+            u, _, vt = np.linalg.svd(rot)
+            fixed = u @ vt
+            if np.linalg.det(fixed) < 0:
+                u = u.copy()
+                u[:, -1] *= -1
+                fixed = u @ vt
+            return t3d.quaternions.mat2quat(fixed)
 
     def _trans_endpose(self, arm_tag=None, is_endpose=False):
         if arm_tag is None:
@@ -599,7 +620,7 @@ class Robot:
         if is_endpose == False:
             dis -= 0.12
         endpose_arr[:3, 3] = ee_pose.p + endpose_arr[:3, :3] @ np.array([dis, 0, 0]).T
-        res = (endpose_arr[:3, 3].tolist() + t3d.quaternions.mat2quat(endpose_arr[:3, :3]).tolist())
+        res = (endpose_arr[:3, 3].tolist() + self._mat2quat(endpose_arr[:3, :3]).tolist())
         return res
 
     def _entity_qf(self, entity):

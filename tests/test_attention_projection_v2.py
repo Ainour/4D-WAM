@@ -99,6 +99,7 @@ def test_yrc_mot_recorder_captures_exact_probabilities_and_metadata():
     mot._record_enabled = True
     mot._record_layers = {3}
     mot._attn_weights_buffer = []
+    mot._attention_intervention = None
     mot.eval()
 
     q = torch.randn(1, 2, 8)

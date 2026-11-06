@@ -1,0 +1,11 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid_all_preserve_mass
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_as_copy_local_transport.create_as_copy_local_transport
+# Radius in grid cells: 1 permits the matching cell and its 3x3 neighborhood.
+as_transport_radius: 1
+# Initial probability of keeping the same cell; remaining 5% goes to neighbors.
+as_transport_center_probability: 0.95
+# Bounded content correction to the fixed positional log-prior.
+as_transport_logit_bound: 2.0

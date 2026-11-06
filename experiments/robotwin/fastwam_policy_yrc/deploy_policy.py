@@ -351,6 +351,14 @@ class WorldActionRobotWinPolicy:
         # direct signature check misses the parent params — walk the MRO.
         if self._infer_action_accepts("vggt_image_is_pad"):
             infer_kwargs["vggt_image_is_pad"] = processed_vggt_images
+        if (
+            os.environ.get("FASTWAM_DEFORMABLE_ATTN_DIR")
+            and self._infer_action_accepts("deformable_attn_image")
+        ):
+            # Keep the attention overlay tied to the actual head-camera sensor
+            # frame, rather than recropping the three-camera model mosaic.
+            infer_kwargs["deformable_attn_image"] = observation["observation"]["head_camera"]["rgb"]
+            infer_kwargs["deformable_attn_image_source"] = "raw_head_camera_observation"
         if self._infer_action_accepts("num_video_frames"):
             infer_kwargs["num_video_frames"] = int(self._num_video_frames)
         # Attention vis lives on infer_action (env: FASTWAM_ATTN_VIS_DIR).

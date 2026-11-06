@@ -1,0 +1,16 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid_all_preserve_mass
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_as_copy_head_moe.create_as_copy_head_moe
+# Existing 24 attention heads: first 6 shared, top-12 from the remaining 18.
+# Route complete action head outputs before O. All head attention is computed.
+as_head_shared: 6
+as_head_top_k: 12
+as_head_temperature: 1.0
+# Weight std = this value / sqrt(full Q width); small random logits break ties.
+as_head_init_std: 0.01
+# Layer-mean load balancing of routable heads only; 0 disables the added loss.
+as_head_balance_weight: 0.01
+# Optional verified Preserve-mass weights ONLY. Use resume for same-variant load.
+as_head_init_checkpoint: null

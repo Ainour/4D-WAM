@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
@@ -28,7 +29,15 @@ class _IsolatedImageSpatialBase(FastWAMFutureAntiCollapse):
     experiment_state_prefixes: tuple[str, ...] = ()
 
     def load_checkpoint(self, path, optimizer=None):
-        payload = torch.load(path, map_location=self.device)
+        # Diagnostic evaluation can coexist with other GPU jobs by staging the
+        # checkpoint on CPU instead of allocating a second full GPU copy while
+        # the model is already resident. The default remains unchanged.
+        map_location = (
+            "cpu"
+            if os.environ.get("FASTWAM_CHECKPOINT_LOAD_CPU", "0") == "1"
+            else self.device
+        )
+        payload = torch.load(path, map_location=map_location)
         if "mot" not in payload:
             raise ValueError(f"Checkpoint missing `mot` key: {path}")
         has_experiment = any(

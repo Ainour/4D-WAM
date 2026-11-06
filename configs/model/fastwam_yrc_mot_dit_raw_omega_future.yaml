@@ -1,0 +1,16 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_spatial_tokenizer_future_factories.create_raw_omega_future
+
+# Preserve all 24x32 VGGT-Omega patches for both current and future streams.
+spatial_raw_input_hw: [24, 32]
+spatial_raw_use_norm: true
+spatial_perceiver_pretrained_path: null
+
+loss:
+  lambda_spatial_future_diversity: 0.1
+  lambda_spatial_future_variance: 0.05
+  spatial_future_variance_target: 1.0
+  use_spatial_future_cosine: false

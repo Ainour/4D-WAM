@@ -178,8 +178,15 @@ def main(cfg: DictConfig):
     run_ts = output_dir.name
     if run_ts == "":
         raise ValueError(f"Invalid EVALUATION.output_dir (missing run_ts): {output_dir}")
-    # Always write eval artifacts to NAS project tree first.
-    local_results_root = PROJECT_ROOT / "evaluate_results" / "robotwin"
+    # Always write eval artifacts to a seekable local/NAS tree first. Keep the
+    # historical project path as the default, but allow diagnostic jobs to
+    # bypass installations where that path is an OSS symlink.
+    local_results_override = os.environ.get("FASTWAM_LOCAL_RESULTS_ROOT", "").strip()
+    local_results_root = (
+        Path(local_results_override).expanduser().resolve()
+        if local_results_override
+        else PROJECT_ROOT / "evaluate_results" / "robotwin"
+    )
     run_output_dir = local_results_root / ckpt_tag / run_ts
     run_output_dir.mkdir(parents=True, exist_ok=True)
     log_file = run_output_dir / (

@@ -1,0 +1,25 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse_grid_pool_future_anti
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_spatial_future_anti_factories.create_spatial_future_anti
+
+# Base for the spatial-expert ablations. With both switches off this is
+# functionally the GridPool + predicted-future anti-collapse model.
+
+# SpatialDiT init. null = stock random init. Otherwise a payload produced by
+# scripts/preprocess_spatial_dit_backbone.py (Wan2.2 video DiT interpolated to
+# hidden 2048, Wan timestep-0 modulation folded into block.modulation).
+# Relative paths resolve against the repository root.
+spatial_dit_pretrained_path: null
+
+# Spatial RoPE. "none" = stock (all spatial tokens at position 0).
+# "head_aligned" = GridPool token (r, c) uses Wan 3-D RoPE of head-video token
+# (frame, r, c); current tokens at latent frame 0, future tokens at
+# spatial_rope_future_latent_frame.
+spatial_rope_mode: none
+# Composite first-frame video token grid; head camera = full-width top 8x10.
+spatial_rope_video_grid_hw: [12, 10]
+# 33 video frames -> 9 latent frames (Wan VAE temporal stride 4); the spatial
+# future target is the last frame -> latent index 8. Checked at runtime.
+spatial_rope_future_latent_frame: 8

@@ -1,0 +1,19 @@
+defaults:
+  - fastwam_yrc_mot_dit
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_vggt_mot_dit_raw_omega_current.create_raw_omega_current
+vggt_type: vggt_omega
+vggt_pretrained_path: /mnt/data/oss/data/model/vggt-omega/vggt_omega_1b_512.pt
+
+# 768 original patch features directly enter the spatial expert.
+# No Perceiver, pooling, V/S exchange, attention copy, or spatial future.
+spatial_raw_input_hw: [24, 32]
+spatial_raw_use_norm: false
+mot_checkpoint_mixed_attn: true
+
+loss:
+  lambda_video: 1.0
+  lambda_action: 1.0
+# Retain the current-family spatial cosine reconstruction loss (fixed weight 1).
+# This is current reconstruction, not spatial future prediction or anti-loss.

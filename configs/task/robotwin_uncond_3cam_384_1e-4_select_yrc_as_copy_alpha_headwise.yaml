@@ -1,0 +1,5 @@
+# @package _global_
+defaults:
+  - robotwin_uncond_3cam_384_1e-4_select_yrc_as_copy_dynamic_alpha
+  - override /model: fastwam_yrc_as_copy_alpha_headwise
+  - _self_

@@ -1,0 +1,4 @@
+defaults:
+  - fastwam_yrc_as_copy_dynamic_alpha
+  - _self_
+_target_: fastwam.models.wan22.yrc_fastwam_as_copy_alpha_headwise.create_alpha_headwise

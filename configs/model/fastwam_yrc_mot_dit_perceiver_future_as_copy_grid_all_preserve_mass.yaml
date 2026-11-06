@@ -1,0 +1,8 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid_middle
+  - _self_
+
+# Reuse the exact middle-copy factory/attention operator. Only layer coverage
+# changes: preserve native spatial mass and replace its conditional distribution
+# with head-video's distribution at every block of the 30-layer model.
+as_copy_middle_layers: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]

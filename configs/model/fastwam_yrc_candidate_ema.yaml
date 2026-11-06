@@ -1,0 +1,16 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse_grid_pool_future_anti
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_candidate_ema.create_candidate_ema
+
+candidate_video_grid_hw: [12, 10]
+candidate_head_grid_hw: [8, 10]
+candidate_layers: [6, 7, 8, 11, 12]
+candidate_coverage: 0.8
+candidate_minimum_mass: 0.7
+# Constant from the first batch. No auxiliary-loss warm-up or confidence gate.
+candidate_loss_weight: 0.01
+# Cosine momentum schedule, indexed by successful optimizer updates.
+candidate_ema_initial: 0.999
+candidate_ema_final: 1.0

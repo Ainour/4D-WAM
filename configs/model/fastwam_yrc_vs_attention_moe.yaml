@@ -1,0 +1,10 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid_all_preserve_mass
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_video_spatial_moe.create_attention_video_spatial_moe
+# Per output head: 2 video-addressed + 2 spatial-addressed query experts.
+vs_moe_experts_per_modality: 2
+vs_moe_temperature: 1.0
+vs_moe_init_std: 0.01
+vs_moe_init_checkpoint: null

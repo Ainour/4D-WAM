@@ -1,0 +1,18 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse
+  - _self_
+
+_target_: fastwam.runtime.create_yrc_fastwam_vggt_mot_dit_perceiver_future_anticollapse_grid_pool
+
+# Only the spatial compression differs from the original future-anti baseline:
+# raw Omega 24x32 patches are adaptive-average-pooled to an 8x10 token grid.
+spatial_pool_input_hw: [24, 32]
+spatial_pool_output_hw: [8, 10]
+spatial_pool_use_norm: true
+
+# GridPool does not use learned Perceiver weights. This must remain null.
+spatial_perceiver_pretrained_path: null
+
+# The parent constructor creates a temporary resampler before replacing it.
+# Runtime forces its temporary token count to match the final 8x10 grid.
+spatial_perceiver_num_latents: 80

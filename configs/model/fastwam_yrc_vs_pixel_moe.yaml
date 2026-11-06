@@ -1,0 +1,12 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid_all_preserve_mass
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_video_spatial_moe.create_pixel_video_spatial_moe
+# Per output head: 2 video + 2 spatial K/V experts, dense soft routing per pixel.
+vs_moe_experts_per_modality: 2
+vs_moe_temperature: 1.0
+# Residual projection/router std = this / sqrt(input width).
+vs_moe_init_std: 0.01
+# Optional weights-only initialization; resume is exact same-variant loading.
+vs_moe_init_checkpoint: null

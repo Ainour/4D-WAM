@@ -713,6 +713,9 @@ class Wan22Trainer:
                     grad_norm = self.accelerator.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
                     self.optimizer.step()
                     if not self.accelerator.optimizer_step_was_skipped:
+                        after_step = getattr(unwrapped_model, "after_successful_optimizer_step", None)
+                        if after_step is not None:
+                            after_step()
                         self.scheduler.step()
                     self.optimizer.zero_grad(set_to_none=True)
                     self.global_step += 1

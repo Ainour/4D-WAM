@@ -1,0 +1,18 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid_all_preserve_mass
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_spatial_decision.create_spatial_decision
+decision_mode: position
+decision_rank: 16
+decision_copy_init: 0.9
+decision_transport_enabled: true
+decision_radius: 1
+decision_center_probability: 0.95
+decision_logit_bound: 2.0
+# Intervals count training microbatches, not optimizer steps.
+decision_metrics_every: 20
+decision_cf_every: 20
+decision_cf_weight: 0.01
+decision_cf_temperature: 0.1
+decision_init_checkpoint: null

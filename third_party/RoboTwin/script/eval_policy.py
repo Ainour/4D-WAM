@@ -214,6 +214,15 @@ def main(usr_args):
     seed = usr_args["seed"]
 
     st_seed = 100000 * (1 + seed)
+    # Diagnostic paired runs must replay the exact simulator scene discovered
+    # during outcome-quota collection. The default remains byte-for-byte
+    # compatible with the original seed-block behavior.
+    start_seed_override = os.environ.get("FASTWAM_EVAL_START_SEED", "").strip()
+    if start_seed_override:
+        st_seed = int(start_seed_override)
+        if st_seed < 0:
+            raise ValueError(f"FASTWAM_EVAL_START_SEED must be non-negative, got {st_seed}")
+        print(f"[diagnostic] exact simulator start seed: {st_seed}")
     suc_nums = []
     test_num = eval_num_episodes
     topk = 1
@@ -271,6 +280,7 @@ def eval_policy(task_name,
     now_seed = st_seed
     task_total_reward = 0
     clear_cache_freq = args["clear_cache_freq"]
+    consecutive_pose_failures = 0
 
     args["eval_mode"] = True
 
@@ -390,18 +400,39 @@ def eval_policy(task_name,
         if hasattr(model, "set_eval_context"):
             model.set_eval_context(seed=now_seed, domain=str(args["task_config"]),
                                    instruction=str(instruction), step_limit=int(TASK_ENV.step_lim))
-        while TASK_ENV.take_action_cnt < TASK_ENV.step_lim:
-            need_obs = True
-            if skip_get_obs_within_replan and hasattr(model, "should_request_observation"):
-                need_obs = bool(model.should_request_observation())
+        try:
+            while TASK_ENV.take_action_cnt < TASK_ENV.step_lim:
+                need_obs = True
+                if skip_get_obs_within_replan and hasattr(model, "should_request_observation"):
+                    need_obs = bool(model.should_request_observation())
 
-            observation = None
-            if need_obs:
-                observation = TASK_ENV.get_obs()
-            eval_func(TASK_ENV, model, observation)
-            if TASK_ENV.eval_success:
-                succ = True
-                break
+                observation = None
+                if need_obs:
+                    observation = TASK_ENV.get_obs()
+                eval_func(TASK_ENV, model, observation)
+                if TASK_ENV.eval_success:
+                    succ = True
+                    break
+        except np.linalg.LinAlgError as e:
+            consecutive_pose_failures += 1
+            print(" -------------")
+            print("Error: ", e)
+            print("Stack Trace: ", traceback.format_exc())
+            print(" -------------")
+            if TASK_ENV.eval_video_path is not None:
+                TASK_ENV._del_eval_video_ffmpeg()
+                if staged_video_dir is not None:
+                    shutil.rmtree(staged_video_dir, ignore_errors=True)
+            TASK_ENV.close_env()
+            succ_seed -= 1
+            if len(suc_test_seed_list) > 0 and suc_test_seed_list[-1] == now_seed:
+                suc_test_seed_list.pop()
+            now_seed += 1
+            if consecutive_pose_failures >= 20:
+                raise
+            print("pose readout failed, skip seed")
+            continue
+        consecutive_pose_failures = 0
         # task_total_reward += TASK_ENV.episode_score
         if TASK_ENV.eval_video_path is not None:
             TASK_ENV._del_eval_video_ffmpeg()

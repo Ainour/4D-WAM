@@ -1,0 +1,12 @@
+defaults:
+  - fastwam_yrc_spatial_future_anti
+  - _self_
+
+# Single change vs GridPool + future anti: head-aligned 3-D RoPE for spatial tokens.
+spatial_dit_pretrained_path: null
+spatial_rope_mode: head_aligned
+
+# robotwin_select_yrc: 33 observation steps sampled at action/video ratio 4
+# -> 9 input video frames -> 3 VAE latent frames (temporal stride 4).
+# The spatial-future target is the last frame, hence latent index 2, not 8.
+spatial_rope_future_latent_frame: 2

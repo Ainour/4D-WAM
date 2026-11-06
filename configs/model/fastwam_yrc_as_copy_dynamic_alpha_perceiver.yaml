@@ -1,0 +1,11 @@
+defaults:
+  - fastwam_yrc_as_copy_dynamic_alpha
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_as_copy_dynamic_alpha_perceiver.create_as_copy_dynamic_alpha_perceiver
+as_copy_mode: perceiver
+spatial_perceiver_num_latents: 128
+spatial_perceiver_depth: 6
+spatial_perceiver_pretrained_path: null
+# Inherit all 30 intervention layers, alpha settings, geometry and losses.
+# as_copy_grid_output_hw is unused: Perceiver outputs 128 learned latents.

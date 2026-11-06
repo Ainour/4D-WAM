@@ -1,0 +1,8 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid_all_preserve_mass
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_as_copy_layer_alpha.create_as_copy_layer_alpha
+as_alpha_init: 0.9
+# Weight-only initialization; do not use resume=old_preserve_mass.pt.
+as_alpha_init_checkpoint: null

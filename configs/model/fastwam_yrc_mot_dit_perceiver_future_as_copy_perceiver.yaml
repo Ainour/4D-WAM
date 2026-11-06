@@ -1,0 +1,13 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse
+  - _self_
+
+_target_: fastwam.runtime.create_yrc_fastwam_vggt_mot_dit_perceiver_future_as_copy_perceiver
+
+# RoboTwin mosaic: head 256x320 above two 128x160 wrist views.  Wan's
+# first-frame 12x10 grid therefore has the head camera in its top 8x10 rows.
+as_copy_video_grid_hw: [12, 10]
+as_copy_head_grid_hw: [8, 10]
+as_copy_omega_grid_hw: [24, 32]
+as_copy_grid_output_hw: [8, 10]
+as_copy_scale: 1.0

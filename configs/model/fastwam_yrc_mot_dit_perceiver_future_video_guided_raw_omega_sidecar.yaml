@@ -1,0 +1,27 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse
+  - _self_
+
+_target_: fastwam.runtime.create_yrc_fastwam_vggt_mot_dit_perceiver_future_video_guided_raw_omega_sidecar
+
+# Raw Omega remains 24x32.  A->head-video (top 8x10 of the 12x10 composite
+# video grid) supplies the routing distribution; Omega supplies only values.
+vgro_omega_grid_hw: [24, 32]
+vgro_video_grid_hw: [12, 10]
+vgro_head_grid_hw: [8, 10]
+
+# Existing evaluations show video guidance is most useful in these middle layers.
+vgro_layers: [6, 7, 8, 11, 12]
+vgro_detach_video_attention: true
+vgro_detach_routing_mass: true
+
+# tanh(gate)=0 gives an exact functional warm start from the baseline ckpt.
+vgro_gate_init: 0.0
+
+loss:
+  # Anti-collapse on reconstructed predicted-clean spatial_future, not on its
+  # flow velocity. These are intentionally enabled for this training variant.
+  lambda_spatial_future_diversity: 0.1
+  lambda_spatial_future_variance: 0.05
+  spatial_future_variance_target: 1.0
+  use_spatial_future_cosine: false

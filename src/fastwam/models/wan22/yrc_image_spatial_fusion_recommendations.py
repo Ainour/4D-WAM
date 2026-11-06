@@ -168,6 +168,17 @@ class MultiScaleDeformableLayer(_ZeroResidual):
             b, h, q.shape[2], self.num_scales, self.num_points
         )
 
+        # Optional inference-time diagnostic payload. This is deliberately kept
+        # out of state_dict and disabled unless the caller opts in at the model
+        # level; it represents the module's deformable sampling distribution,
+        # not the ordinary MoT QK attention map.
+        if getattr(self, "_capture_deformable_attention", False):
+            self._last_deformable_attention = {
+                "reference": reference.detach().float().mean(dim=(0, 1)).cpu(),
+                "offsets": offsets.detach().float().mean(dim=(0, 1)).cpu(),
+                "weights": weights.detach().float().mean(dim=(0, 1)).cpu(),
+            }
+
         base = video_v.reshape(b, h, 8, 10, d)
         sampled = []
         for scale in range(self.num_scales):
@@ -314,12 +325,35 @@ class MoTFusionRecommendation(MoT):
         # Only the 8x10 head camera participates; wrist streams remain untouched.
         return action, slice(0, 80), slice(x["Sv"], x["Sv"] + x["Sc"])
 
-    def _mixed_attention(self, q_cat, k_cat, v_cat, attention_mask):
-        layer_idx = self._ifr_layer_counter
+    def _mixed_attention(
+        self,
+        q_cat,
+        k_cat,
+        v_cat,
+        attention_mask,
+        layer_idx: int = 0,
+        expert_order=None,
+        seq_lens=None,
+        query_mode: str = "joint",
+        key_expert_order=None,
+        key_seq_lens=None,
+    ):
+        # MoT's recorder, QK diagnostics and layer-specific interventions need
+        # the caller's layer metadata. The fusion branch keeps its own counter
+        # for its residual bank, but must not replace the MoT layer index.
+        fusion_layer_idx = self._ifr_layer_counter
         self._ifr_layer_counter += 1
-        base = MoT._mixed_attention(self, q_cat, k_cat, v_cat, attention_mask)
+        base = MoT._mixed_attention(
+            self, q_cat, k_cat, v_cat, attention_mask,
+            layer_idx=layer_idx,
+            expert_order=expert_order,
+            seq_lens=seq_lens,
+            query_mode=query_mode,
+            key_expert_order=key_expert_order,
+            key_seq_lens=key_seq_lens,
+        )
         slices = self._slices(q_cat.shape[1], k_cat.shape[1])
-        if slices is None or not (0 <= layer_idx < len(self.fusion_recommendation.layers)):
+        if slices is None or not (0 <= fusion_layer_idx < len(self.fusion_recommendation.layers)):
             return base
         action, video, spatial = slices
         q = rearrange(q_cat[:, action], "b s (h d) -> b h s d", h=self.num_heads)
@@ -327,13 +361,13 @@ class MoTFusionRecommendation(MoT):
         vv = rearrange(v_cat[:, video], "b s (h d) -> b h s d", h=self.num_heads)
         sk = rearrange(k_cat[:, spatial], "b s (h d) -> b h s d", h=self.num_heads)
         sv = rearrange(v_cat[:, spatial], "b s (h d) -> b h s d", h=self.num_heads)
-        correction_h = self.fusion_recommendation.layers[layer_idx](
+        correction_h = self.fusion_recommendation.layers[fusion_layer_idx](
             q, vk, vv, sk, sv, self._ifr_geometry
         )
         correction = rearrange(correction_h, "b h s d -> b s (h d)")
         out = base.clone()
         out[:, action] = out[:, action] + correction
-        if layer_idx == len(self.fusion_recommendation.layers) - 1:
+        if fusion_layer_idx == len(self.fusion_recommendation.layers) - 1:
             self._ifr_last_metrics = {
                 f"metric_ifr_{self.fusion_recommendation.kind}_rms": correction.float().square().mean().sqrt().detach()
             }

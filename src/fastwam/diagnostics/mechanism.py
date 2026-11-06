@@ -6,6 +6,7 @@ device; only scalars and small attention profiles are copied to the CPU.
 from __future__ import annotations
 
 import math
+import os
 import time
 import torch
 
@@ -16,30 +17,89 @@ SUPPORTED = {
     "RawOmegaRelationEncoder",
 }
 BRANCHES = ("video_head", "video_left", "video_right", "omega", "common")
+ATTENTION_PREFIXES = {
+    f"attn_{mode}_{modality}": (mode, modality)
+    for mode in ("remove_top", "remove_random", "keep_top", "keep_random")
+    for modality in ("video", "spatial", "action")
+}
+ATTENTION_PREFIXES["attn_identity"] = ("identity", "video")
+POSITION_INTERVENTIONS = {"spatial_raw_shift"}
 
 
 class MechanismRecorder:
-    def __init__(self, model, *, intervention="none", layers=None):
-        if intervention not in {"none", "zero_residual"}:
-            raise ValueError("intervention must be none or zero_residual")
+    def __init__(self, model, *, intervention="none", layers=None,
+                 attention_fraction=None, attention_seed=None):
+        if intervention not in {"none", "zero_residual", *ATTENTION_PREFIXES, *POSITION_INTERVENTIONS}:
+            raise ValueError(
+                "intervention must be none, zero_residual, an attention intervention, "
+                "or spatial_raw_shift"
+            )
         self.model = model
         self.intervention = intervention
         self.layers = None if layers is None else set(layers)
+        self.attention_fraction = float(
+            attention_fraction if attention_fraction is not None
+            else os.environ.get("FASTWAM_DIAG_ATTN_FRACTION", "0.1")
+        )
+        self.attention_seed = int(
+            attention_seed if attention_seed is not None
+            else os.environ.get("FASTWAM_DIAG_ATTN_SEED", "0")
+        )
+        if not 0.0 < self.attention_fraction <= 1.0:
+            raise ValueError("attention_fraction must be in (0, 1]")
         self.rows = []
         self.handles = []
         self.calls = {}
         self.matched = []
+        self._attention_root = None
+        self.position_shift = None
+        self.position_grid = None
+        self.position_calls = 0
 
     def __enter__(self):
         root = getattr(self.model, "mot", self.model)
         # Discover first so unsupported interventions cannot partially change a run.
         modules = [(n, m) for n, m in root.named_modules()
                    if type(m).__name__ in SUPPORTED]
-        if self.intervention != "none" and not modules:
+        is_attention = self.intervention in ATTENTION_PREFIXES
+        if self.intervention in POSITION_INTERVENTIONS:
+            aggregator = getattr(getattr(self.model, "vggt", None), "aggregator", None)
+            if aggregator is None or not hasattr(aggregator, "register_forward_hook"):
+                raise ValueError("spatial_raw_shift requires a hookable model.vggt.aggregator")
+            self.position_shift = self._parse_pair(
+                os.environ.get("FASTWAM_RAW_POSITION_SHIFT", "1,0"),
+                name="FASTWAM_RAW_POSITION_SHIFT",
+            )
+            self.position_grid = self._parse_pair(
+                os.environ.get("FASTWAM_RAW_POSITION_GRID", "24,32"),
+                name="FASTWAM_RAW_POSITION_GRID",
+            )
+            if self.position_shift == (0, 0):
+                raise ValueError("spatial_raw_shift needs a non-zero (dy,dx) offset")
+            if min(self.position_grid) <= 0:
+                raise ValueError("FASTWAM_RAW_POSITION_GRID must be positive")
+            if abs(self.position_shift[0]) >= self.position_grid[0] or abs(self.position_shift[1]) >= self.position_grid[1]:
+                raise ValueError("Raw spatial shift must be smaller than the configured grid")
+            self.handles.append(aggregator.register_forward_hook(self._raw_position_shift_hook))
+            self.matched.append("vggt.aggregator.raw_patch_position_shift")
+        if self.intervention == "zero_residual" and not modules:
             raise ValueError("This model has no supported residual intervention; refusing a no-op ablation")
         if any(m.training for _, m in modules):
             raise ValueError("MechanismRecorder is evaluation-only; call model.eval() first")
         self.matched = [n for n, _ in modules]
+        if is_attention:
+            if not hasattr(root, "set_attention_intervention"):
+                raise ValueError("This model has no supported action-attention intervention")
+            if root.training:
+                raise ValueError("MechanismRecorder is evaluation-only; call model.eval() first")
+            mode, modality = ATTENTION_PREFIXES[self.intervention]
+            root.set_attention_intervention(
+                mode=mode, modality=modality, fraction=self.attention_fraction,
+                layers=None if self.layers is None else sorted(self.layers),
+                seed=self.attention_seed,
+            )
+            self._attention_root = root
+            self.matched.append("mot.action_attention")
         self.started = time.perf_counter()
         for name, module in modules:
             self.handles.append(module.register_forward_hook(self._hook(name), with_kwargs=True))
@@ -48,6 +108,46 @@ class MechanismRecorder:
             self.handles.append(perceiver.register_forward_hook(self._representation_hook))
             self.matched.append("spatial_perceiver")
         return self
+
+    @staticmethod
+    def _parse_pair(value, *, name):
+        try:
+            result = tuple(int(part.strip()) for part in str(value).split(","))
+        except ValueError as exc:
+            raise ValueError(f"{name} must be two comma-separated integers, got {value!r}") from exc
+        if len(result) != 2:
+            raise ValueError(f"{name} must be two comma-separated integers, got {value!r}")
+        return result
+
+    def _raw_position_shift_hook(self, module, args, output):
+        del module, args
+        if not isinstance(output, tuple) or len(output) != 2:
+            raise ValueError("Expected VGGT aggregator output (aggregated_tokens_list, patch_start_idx)")
+        token_layers, patch_start = output
+        if not isinstance(token_layers, (list, tuple)) or not token_layers:
+            raise ValueError("VGGT aggregator returned no token layers")
+        tokens = token_layers[-1]
+        if not torch.is_tensor(tokens) or tokens.ndim != 4:
+            raise ValueError("Expected final VGGT tokens [B,views,tokens,channels]")
+        patch_start = int(patch_start)
+        height, width = self.position_grid
+        patch_tokens = tokens[..., patch_start:, :]
+        expected = height * width
+        if patch_tokens.shape[-2] != expected:
+            raise ValueError(
+                f"Raw VGGT patch count {patch_tokens.shape[-2]} does not match "
+                f"diagnostic grid {height}x{width}={expected}"
+            )
+        grid = patch_tokens.reshape(*patch_tokens.shape[:-2], height, width, patch_tokens.shape[-1])
+        shifted = torch.roll(grid, shifts=self.position_shift, dims=(-3, -2)).reshape_as(patch_tokens)
+        updated = tokens.clone()
+        updated[..., patch_start:, :] = shifted
+        layers_out = list(token_layers)
+        layers_out[-1] = updated
+        if isinstance(token_layers, tuple):
+            layers_out = tuple(layers_out)
+        self.position_calls += 1
+        return layers_out, patch_start
 
     def _representation_hook(self, module, args, output):
         tokens = output[0] if isinstance(output, tuple) else output
@@ -76,10 +176,15 @@ class MechanismRecorder:
                                           token_count=int(tokens.shape[1]), sampled_tokens=n), "profiles": {}})
 
     def __exit__(self, *exc):
-        for handle in self.handles:
-            handle.remove()
-        self.handles.clear()
-        self.wall_seconds = time.perf_counter() - self.started
+        try:
+            for handle in self.handles:
+                handle.remove()
+            self.handles.clear()
+        finally:
+            if self._attention_root is not None:
+                self._attention_root.clear_attention_intervention()
+                self._attention_root = None
+            self.wall_seconds = time.perf_counter() - self.started
 
     def _hook(self, name):
         def hook(module, args, kwargs, output):
@@ -141,6 +246,14 @@ class MechanismRecorder:
         return hook
 
     def payload(self, *, step):
-        return {"step": int(step), "intervention": self.intervention,
+        payload = {"step": int(step), "intervention": self.intervention,
+                "attention_fraction": self.attention_fraction,
+                "attention_seed": self.attention_seed,
+                "layers": None if self.layers is None else sorted(self.layers),
                 "wall_seconds_including_diagnostics": self.wall_seconds,
                 "matched_modules": self.matched, "rows": self.rows}
+        if self.position_shift is not None:
+            payload["raw_position_shift_dy_dx"] = list(self.position_shift)
+            payload["raw_position_grid_hw"] = list(self.position_grid)
+            payload["raw_position_shift_aggregator_calls"] = int(self.position_calls)
+        return payload

@@ -1,0 +1,7 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid_all_preserve_mass
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_as_copy_spatial_rescore.create_as_copy_spatial_rescore
+# Bound in log-weight units. Zero-initialized content correction, all 30 layers.
+as_rescore_logit_bound: 1.0

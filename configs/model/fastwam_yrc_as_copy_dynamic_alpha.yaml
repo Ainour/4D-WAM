@@ -1,0 +1,11 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_as_copy_grid_all_preserve_mass
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_as_copy_dynamic_alpha.create_as_copy_dynamic_alpha
+# Full-width inputs are concatenated BEFORE this MLP hidden layer.
+as_dynamic_alpha_hidden_dim: 128
+as_dynamic_alpha_init: 0.9
+as_dynamic_alpha_min: 0.05
+# Detach only gate inputs. Normal attention/backbone gradients remain enabled.
+as_dynamic_alpha_detach_inputs: true

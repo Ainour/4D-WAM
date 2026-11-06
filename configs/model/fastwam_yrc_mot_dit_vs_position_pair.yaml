@@ -1,0 +1,14 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse_grid_pool_future_anti
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_vs_position_factories.create_vs_position_pair
+
+vsp_video_grid_hw: [12, 10]
+vsp_head_grid_hw: [8, 10]
+vsp_layers: null
+vsp_video_from_spatial: true
+vsp_spatial_from_video: true
+# Per-layer, per-head, per-direction tanh gates; zero preserves GridPool baseline.
+vsp_gate_init: 0.0
+vsp_collect_diagnostics: true

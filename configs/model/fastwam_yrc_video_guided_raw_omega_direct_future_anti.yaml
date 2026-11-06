@@ -1,0 +1,32 @@
+defaults:
+  - fastwam_yrc_mot_dit_raw_omega_future
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_fastwam_video_guided_raw_omega_direct_future_anti.create_video_guided_raw_omega_direct_future_anti
+
+# No learned Perceiver, no pooling, and no trainable normalization of the target.
+spatial_raw_input_hw: [24, 32]
+spatial_raw_use_norm: false
+spatial_perceiver_pretrained_path: null
+mot_checkpoint_mixed_attn: true
+
+# Identical readout geometry / layers / mass semantics to original Direct.
+vgro_omega_dim: 2048
+vgro_omega_grid_hw: [24, 32]
+vgro_video_grid_hw: [12, 10]
+vgro_head_grid_hw: [8, 10]
+vgro_layers: [6, 7, 8, 11, 12]
+vgro_detach_video_attention: true
+vgro_detach_routing_mass: true
+vgro_gate_init: 0.0
+
+loss:
+  lambda_spatial: 0.0
+  lambda_spatial_diversity: 0.0
+  lambda_spatial_variance: 0.0
+  lambda_spatial_future: 1.0
+  lambda_spatial_future_diversity: 0.1
+  lambda_spatial_future_variance: 0.05
+  spatial_future_variance_target: 1.0
+  detach_spatial_future_gt: true
+  use_spatial_future_cosine: false

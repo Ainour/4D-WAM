@@ -1,0 +1,14 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse
+  - _self_
+
+_target_: fastwam.runtime.create_yrc_fastwam_vggt_mot_dit_perceiver_future_as_copy_grid
+
+# Direct 1:1 copy: 80 head-video weights read 80 pooled raw-Omega tokens.
+spatial_perceiver_pretrained_path: null
+spatial_perceiver_num_latents: 80
+as_copy_video_grid_hw: [12, 10]
+as_copy_head_grid_hw: [8, 10]
+as_copy_omega_grid_hw: [24, 32]
+as_copy_grid_output_hw: [8, 10]
+as_copy_scale: 1.0

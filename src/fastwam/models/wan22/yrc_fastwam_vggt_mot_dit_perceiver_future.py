@@ -1022,6 +1022,8 @@ class FastWAMFuture(torch.nn.Module):
         rand_device: str = "cpu",
         tiled: bool = False,
         vggt_image_is_pad: Optional[torch.Tensor] = None,
+        deformable_attn_image: Optional[Any] = None,
+        deformable_attn_image_source: Optional[str] = None,
         # ---- optional attention visualization (also via FASTWAM_ATTN_VIS_DIR) ----
         vis_dir: Optional[str] = None,
         vis_steps: Optional[list] = None,
@@ -1033,9 +1035,21 @@ class FastWAMFuture(torch.nn.Module):
         from .yrc_mot_attn_vis import resolve_attn_vis_config, save_action_attention_visualizations
         from .yrc_attention_projection_v2 import save_attention_projection_v2
         import os
+        import json
+        from pathlib import Path
 
         del negative_prompt, text_cfg_scale
         self.eval()
+        deformable_vis_dir = os.environ.get("FASTWAM_DEFORMABLE_ATTN_DIR", "").strip()
+        deformable_vis_limit = max(1, int(os.environ.get("FASTWAM_DEFORMABLE_ATTN_MAX_FRAMES", "6")))
+        deformable_layers = getattr(getattr(self.mot, "fusion_recommendation", None), "layers", None)
+        if deformable_vis_dir and deformable_layers is not None:
+            for layer in deformable_layers:
+                layer._capture_deformable_attention = True
+        qk_stats_dir = os.environ.get("FASTWAM_QK_STATS_DIR", "")
+        if os.environ.get("FASTWAM_QK_STATS", "0") == "1":
+            self.mot.reset_qk_stats()
+            self.mot._qk_denoise_step = -1
         if vggt_image_is_pad is None:
             raise ValueError("`vggt_image_is_pad` is required for FastWAMFuture infer_action.")
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
@@ -1193,6 +1207,8 @@ class FastWAMFuture(torch.nn.Module):
         for step_idx, (step_t_action, step_delta_action) in enumerate(
             zip(infer_timesteps_action, infer_deltas_action)
         ):
+            if os.environ.get("FASTWAM_QK_STATS", "0") == "1":
+                self.mot._qk_denoise_step = int(step_idx)
             timestep_action = step_t_action.unsqueeze(0).to(dtype=latents_action.dtype, device=self.device)
             record_this = vis_cfg is not None and step_idx in vis_cfg["vis_steps"]
             if record_this:
@@ -1263,6 +1279,50 @@ class FastWAMFuture(torch.nn.Module):
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)
 
         self.mot.disable_record()
+        if qk_stats_dir:
+            self.mot.dump_qk_stats(qk_stats_dir)
+        if deformable_vis_dir and deformable_layers is not None:
+            frame_idx = int(getattr(self, "_deformable_attn_frame_idx", 0))
+            if frame_idx < deformable_vis_limit:
+                from .yrc_attention_projection_v2 import _to_uint8_image
+                from PIL import Image
+
+                out_dir = Path(deformable_vis_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                if deformable_attn_image is not None:
+                    # This is the raw head_camera observation supplied by the
+                    # policy; do not try to infer camera boundaries in mosaic.
+                    rgb = _to_uint8_image(deformable_attn_image)
+                    head_image_source = deformable_attn_image_source or "explicit_deformable_attn_image"
+                else:
+                    # Safe fallback for ad-hoc callers that only provide the
+                    # model's head+wrists mosaic (head occupies rows 0:256).
+                    mosaic = _to_uint8_image(input_image)
+                    head_height = max(1, (mosaic.shape[0] * 2) // 3)
+                    rgb = mosaic[:head_height]
+                    head_image_source = "top_two_thirds_mosaic_fallback"
+                Image.fromarray(rgb).save(out_dir / f"frame_{frame_idx:04d}.jpg", quality=92)
+                layer_payload = {}
+                for layer_idx, layer in enumerate(deformable_layers):
+                    payload = getattr(layer, "_last_deformable_attention", None)
+                    if payload is None:
+                        continue
+                    layer_payload[str(layer_idx)] = {
+                        name: value.numpy().tolist() for name, value in payload.items()
+                    }
+                metadata = {
+                    "frame": frame_idx,
+                    "denoising_step": int(num_inference_steps) - 1,
+                    "num_inference_steps": int(num_inference_steps),
+                    "image": f"frame_{frame_idx:04d}.jpg",
+                    "head_image_hw": [int(rgb.shape[0]), int(rgb.shape[1])],
+                    "head_image_source": head_image_source,
+                    "layers": layer_payload,
+                }
+                (out_dir / f"frame_{frame_idx:04d}.json").write_text(
+                    json.dumps(metadata, separators=(",", ":")), encoding="utf-8"
+                )
+                self._deformable_attn_frame_idx = frame_idx + 1
         return {
             "action": latents_action[0].detach().to(device="cpu", dtype=torch.float32),
         }

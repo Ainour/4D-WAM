@@ -1,0 +1,20 @@
+defaults:
+  - fastwam_yrc_mot_dit_perceiver_future_anticollapse
+  - _self_
+
+_target_: fastwam.models.wan22.yrc_spatial_tokenizer_future_factories.create_conv_spatial_future
+
+# Wan-style local spatial patchification: 24x32 -> 12x16 = 192 tokens.
+# The temporal kernel/stride stay one because Omega frames are encoded separately.
+spatial_conv_input_hw: [24, 32]
+spatial_conv_kernel_size: [1, 2, 2]
+spatial_conv_stride: [1, 2, 2]
+spatial_conv_use_norm: true
+spatial_conv_average_identity_init: true
+spatial_perceiver_pretrained_path: null
+
+loss:
+  lambda_spatial_future_diversity: 0.1
+  lambda_spatial_future_variance: 0.05
+  spatial_future_variance_target: 1.0
+  use_spatial_future_cosine: false

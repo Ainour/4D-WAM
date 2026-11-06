@@ -1,0 +1,7 @@
+# @package _global_
+defaults:
+  - robotwin_uncond_3cam_384_1e-4_select_yrc_mot_dit_perceiver_future_as_copy_grid_all_preserve_mass
+  - _self_
+
+model:
+  as_copy_scale: 0.5

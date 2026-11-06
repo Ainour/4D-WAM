@@ -39,6 +39,16 @@ MODALITY_COLORS = {
 _ATTN_VIS_CALLS = 0
 
 
+def _action_query_groups(num_queries: int) -> Dict[str, np.ndarray]:
+    """Return stable all/early/middle/late action-query index groups."""
+    indices = np.arange(int(num_queries), dtype=np.int64)
+    groups: Dict[str, np.ndarray] = {"all": indices}
+    for name, chunk in zip(("early", "middle", "late"), np.array_split(indices, 3)):
+        if chunk.size:
+            groups[name] = chunk
+    return groups
+
+
 def parse_vis_layers_spec(
     spec: Union[str, Sequence[int], None],
     num_layers: int,
@@ -327,7 +337,19 @@ def extract_action_to_key_attn(
     key_slices = _action_key_slices(key_order, key_lens)
 
     query_mode = attn_info.get("query_mode", "auto")
-    if query_mode == "action_only" or (query_mode == "auto" and attn.shape[0] != attn.shape[1]):
+    action_query_len = (
+        key_slices["action"].stop - key_slices["action"].start
+        if "action" in key_slices
+        else None
+    )
+    # Some cached-KV branches record the legacy default query_mode="joint"
+    # although Q contains only action rows. Shape is authoritative in that
+    # case: action queries have the same count as the action suffix in K.
+    if (
+        query_mode == "action_only"
+        or (query_mode == "auto" and attn.shape[0] != attn.shape[1])
+        or (action_query_len is not None and attn.shape[0] == action_query_len)
+    ):
         action_attn = attn
     elif "action" in key_slices:
         action_attn = attn[key_slices["action"], :]
@@ -684,6 +706,14 @@ def save_action_attention_visualizations(
             "(softmax over keys; values are only used to form the attended output)"
         ),
     }
+    if "head_moe_gains" in attn_info:
+        from .yrc_head_moe_diagnostics import head_moe_numeric_payload
+
+        npz_payload.update(head_moe_numeric_payload(attn_info))
+    if "vs_moe_mode" in attn_info:
+        from .yrc_video_spatial_moe_diagnostics import video_spatial_moe_payload
+
+        npz_payload.update(video_spatial_moe_payload(attn_info))
     for name in modal_names:
         sl = key_slices[name]
         npz_payload[f"key_slice_{name}_start"] = np.int32(sl.start)
@@ -692,6 +722,64 @@ def save_action_attention_visualizations(
         mod = action_attn[:, sl]
         npz_payload[f"action_to_{name}_mass"] = np.asarray(mod.sum(axis=-1), dtype=np.float32)  # (Sa,)
         npz_payload[f"action_to_{name}_mean"] = np.asarray(mod.mean(axis=0), dtype=np.float32)  # (Nk,)
+
+    # Direct raw-Omega variants do not expose Omega as a key in the shared
+    # MoT softmax.  Their effective action→Omega weights are transported from
+    # action→head-video and recorded separately by MoTVideoGuidedRawOmega.
+    # Preserve those weights explicitly rather than presenting the missing
+    # native action→spatial key slice as the model's spatial readout.
+    def _select_direct(value: Any, field: str) -> np.ndarray:
+        if torch.is_tensor(value):
+            value = value.detach().float().cpu().numpy()
+        array = np.asarray(value, dtype=np.float32)
+        if array.ndim != 4 or array.shape[0] != 1:
+            raise ValueError(f"{field} must be [1,H,A,K], got {array.shape}")
+        array = array[0]
+        if head_idx is None:
+            return array.mean(axis=0)
+        if int(head_idx) >= array.shape[0]:
+            raise ValueError(
+                f"{field} requested head {head_idx}, but only {array.shape[0]} heads exist."
+            )
+        return array[int(head_idx)]
+
+    direct_video_head = None
+    direct_omega_raw = None
+    direct_routing_mass = None
+    direct_gate_scalar = float("nan")
+    if "vgro_attn_video_head" in attn_info or "vgro_attn_omega_raw" in attn_info:
+        required = {"vgro_attn_video_head", "vgro_attn_omega_raw", "vgro_routing_mass"}
+        missing = sorted(required - set(attn_info))
+        if missing:
+            raise ValueError(f"Incomplete Direct raw-Omega recorder fields: {missing}")
+        direct_video_head = _select_direct(
+            attn_info["vgro_attn_video_head"], "vgro_attn_video_head"
+        )
+        direct_omega_raw = _select_direct(
+            attn_info["vgro_attn_omega_raw"], "vgro_attn_omega_raw"
+        )
+        direct_routing_mass = _select_direct(
+            attn_info["vgro_routing_mass"], "vgro_routing_mass"
+        )
+        if direct_video_head.shape[0] != sa or direct_omega_raw.shape[0] != sa:
+            raise ValueError(
+                "Direct recorder action length disagrees with shared attention: "
+                f"video={direct_video_head.shape}, omega={direct_omega_raw.shape}, Sa={sa}."
+            )
+        npz_payload["effective_action_to_video_head_attn"] = direct_video_head
+        npz_payload["effective_action_to_raw_omega_attn"] = direct_omega_raw
+        npz_payload["effective_raw_omega_routing_mass"] = direct_routing_mass
+        gate = attn_info.get("vgro_gate")
+        if gate is not None:
+            if torch.is_tensor(gate):
+                gate = gate.detach().float().cpu().numpy()
+            gate = np.asarray(gate, dtype=np.float32)
+            direct_gate_scalar = float(gate.mean())
+            npz_payload["effective_raw_omega_gate"] = gate
+        npz_payload["effective_raw_omega_note"] = np.asarray(
+            "The raw-Omega distribution is transported from action→head-video. "
+            "It is an overlapping value-memory readout, not a separate MoT softmax modality."
+        )
 
     # Also keep head-averaged full buffer shape metadata if present
     raw_avg = attn_info.get("attn_weights_avg")
@@ -757,7 +845,8 @@ def save_action_attention_visualizations(
     ax2.barh(range(len(modal_names) - 1, -1, -1), masses[::-1], color=colors[::-1])
     ax2.set_yticks(range(len(modal_names) - 1, -1, -1))
     ax2.set_yticklabels(labels[::-1], fontsize=8)
-    ax2.set_xlim(0.0, 1.05)
+    mass_limit = max(1.05, 1.1 * max(masses, default=0.0)) if "head_moe_gains" in attn_info else 1.05
+    ax2.set_xlim(0.0, mass_limit)
     ax2.set_xlabel("mean mass")
     ax2.set_title("routing")
     for yi, m in zip(range(len(modal_names) - 1, -1, -1), masses[::-1]):
@@ -893,13 +982,165 @@ def save_action_attention_visualizations(
                 fig.savefig(os.path.join(image_dir, f"{prefix}_spatial.png"), dpi=150, bbox_inches="tight")
                 plt.close(fig)
 
+    # =====================================================================
+    # Direct raw-Omega · effective action→spatial readout and routing shares
+    # =====================================================================
+    if direct_omega_raw is not None:
+        if direct_omega_raw.shape[1] != 24 * 32:
+            raise ValueError(
+                "Direct raw-Omega visualization expects 24x32 patches, got "
+                f"{direct_omega_raw.shape[1]}."
+            )
+        if direct_video_head.shape[1] != 8 * 10:
+            raise ValueError(
+                "Direct raw-Omega visualization expects an 8x10 head grid, got "
+                f"{direct_video_head.shape[1]}."
+            )
+        groups = _action_query_groups(sa)
+        direct_group_metrics = []
+        if input_image is not None:
+            mosaic_u8 = _to_uint8_image(input_image)
+            head_height = 2 * mosaic_u8.shape[0] // 3
+            head_u8 = mosaic_u8[:head_height]
+        else:
+            mosaic_u8 = None
+            head_u8 = _to_uint8_image(vggt_image) if vggt_image is not None else None
+
+        if not skip_image and head_u8 is not None:
+            fig, axes = plt.subplots(len(groups), 4, figsize=(15, 3.45 * len(groups)), squeeze=False)
+        for row, (group_name, ids) in enumerate(groups.items()):
+            video_head = direct_video_head[ids].mean(axis=0).reshape(8, 10)
+            omega_cond = direct_omega_raw[ids].mean(axis=0).reshape(24, 32)
+            routing = float(direct_routing_mass[ids].mean())
+            base_mass = {
+                name: float(action_attn[ids, key_slices[name]].sum(axis=-1).mean())
+                for name in modal_names
+            }
+            video_camera = {"head": 0.0, "left_wrist": 0.0, "right_wrist": 0.0}
+            if "video" in key_slices and video_grid_hw == (12, 10):
+                first = action_attn[ids, key_slices["video"]].mean(axis=0)[:120].reshape(12, 10)
+                video_camera = {
+                    "head": float(first[:8].sum()),
+                    "left_wrist": float(first[8:, :5].sum()),
+                    "right_wrist": float(first[8:, 5:].sum()),
+                }
+            video_total = max(sum(video_camera.values()), 1e-12)
+            camera_within_video = {k: v / video_total for k, v in video_camera.items()}
+            direct_group_metrics.append(
+                {
+                    "group": group_name,
+                    "base_modality_mass": base_mass,
+                    "camera_mass": video_camera,
+                    "camera_within_video": camera_within_video,
+                    "effective_raw_omega_routing_mass": routing,
+                }
+            )
+            npz_payload[f"direct_{group_name}_video_head_grid"] = video_head.astype(np.float32)
+            npz_payload[f"direct_{group_name}_raw_omega_grid"] = omega_cond.astype(np.float32)
+            npz_payload[f"direct_{group_name}_routing_mass"] = np.float32(routing)
+            if skip_image or head_u8 is None:
+                continue
+            axes[row, 0].imshow(head_u8)
+            axes[row, 0].set_title(f"{group_name}: head camera")
+            axes[row, 0].axis("off")
+            axes[row, 1].imshow(_overlay_heatmap_sharp(head_u8, video_head))
+            axes[row, 1].set_title("Action→head-video · 8×10")
+            axes[row, 1].axis("off")
+            axes[row, 2].imshow(_overlay_heatmap_sharp(head_u8, omega_cond))
+            axes[row, 2].set_title(
+                "Pre-gate effective action→raw-Ω · 24×32\n"
+                f"routing mass={routing:.3f}, tanh(gate)={direct_gate_scalar:.2e}"
+            )
+            axes[row, 2].axis("off")
+            labels = [MODALITY_DISPLAY.get(n, n) for n in modal_names]
+            values = [base_mass[n] for n in modal_names]
+            axes[row, 3].bar(labels, values, color=[MODALITY_COLORS.get(n, "#888") for n in modal_names])
+            axes[row, 3].set_ylim(0.0, 1.0)
+            axes[row, 3].set_ylabel("exclusive MoT softmax mass")
+            axes[row, 3].set_title("Base modality allocation\nΩ is an overlapping readout")
+            axes[row, 3].tick_params(axis="x", rotation=20)
+        if not skip_image and head_u8 is not None:
+            fig.suptitle(
+                f"Direct raw-Omega attention · step={step_idx} layer={layer_idx} · {head_label}",
+                fontsize=13,
+            )
+            fig.tight_layout()
+            fig.savefig(
+                os.path.join(image_dir, f"{prefix}_spatial_effective.png"),
+                dpi=170,
+                bbox_inches="tight",
+            )
+            plt.close(fig)
+
+            fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
+            group_names = [item["group"] for item in direct_group_metrics]
+            x = np.arange(len(group_names))
+            width = 0.8 / max(len(modal_names), 1)
+            for idx, name in enumerate(modal_names):
+                values = [item["base_modality_mass"][name] * 100 for item in direct_group_metrics]
+                axes[0].bar(
+                    x + (idx - (len(modal_names) - 1) / 2) * width,
+                    values,
+                    width,
+                    label=MODALITY_DISPLAY.get(name, name),
+                    color=MODALITY_COLORS.get(name, "#888"),
+                )
+            axes[0].set_xticks(x, group_names)
+            axes[0].set_ylim(0, 100)
+            axes[0].set_ylabel("% of shared MoT attention")
+            axes[0].set_title("Exclusive base modality allocation")
+            axes[0].legend(fontsize=8)
+            camera_colors = {"head": "#4ecdc4", "left_wrist": "#f5b642", "right_wrist": "#ef6f91"}
+            camera_names = list(camera_colors)
+            width = 0.8 / len(camera_names)
+            for idx, name in enumerate(camera_names):
+                values = [item["camera_within_video"][name] * 100 for item in direct_group_metrics]
+                axes[1].bar(
+                    x + (idx - 1) * width,
+                    values,
+                    width,
+                    label=name.replace("_", " "),
+                    color=camera_colors[name],
+                )
+            axes[1].set_xticks(x, group_names)
+            axes[1].set_ylim(0, 100)
+            axes[1].set_ylabel("% within first-frame video")
+            axes[1].set_title("Video camera allocation")
+            axes[1].legend(fontsize=8)
+            routing_values = [
+                item["effective_raw_omega_routing_mass"] * 100 for item in direct_group_metrics
+            ]
+            axes[2].bar(group_names, routing_values, color="#8e79e7")
+            axes[2].set_ylim(0, 100)
+            axes[2].set_ylabel("% of shared MoT attention")
+            axes[2].set_title(
+                "Pre-gate raw-Ω routing mass\n"
+                f"overlaps head-video; tanh(gate)={direct_gate_scalar:.2e}"
+            )
+            fig.suptitle(
+                f"Direct routing breakdown · step={step_idx} layer={layer_idx} · {head_label}",
+                fontsize=13,
+            )
+            fig.tight_layout()
+            fig.savefig(
+                os.path.join(image_dir, f"{prefix}_routing_breakdown.png"),
+                dpi=170,
+                bbox_inches="tight",
+            )
+            plt.close(fig)
+
     npz_path = os.path.join(numeric_dir, f"{prefix}_action_to_key.npz")
     try:
         # Write via local NamedTemporaryFile then os.replace — ossfs rejects zip seek
         # used by np.savez_compressed when writing directly to the mount.
         import tempfile
 
-        with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tmp:
+        # Keep the temporary archive on the destination filesystem.  Using
+        # /tmp here makes os.replace fail with EXDEV for NAS/OSS outputs and
+        # unnecessarily falls back to dozens of loose .npy files.
+        with tempfile.NamedTemporaryFile(
+            suffix=".npz", dir=numeric_dir, delete=False
+        ) as tmp:
             tmp_path = tmp.name
         try:
             np.savez_compressed(tmp_path, **npz_payload)

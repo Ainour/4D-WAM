@@ -1,0 +1,33 @@
+{
+  "baseline": "AntiCollapse-128",
+  "runs": [
+    {
+      "name": "AntiCollapse-128",
+      "rates_csv": "../.result_analys/success_rates_latest.csv",
+      "experiment": "omega_perceiver_future_anticollapse_128_step118005",
+      "trajectories": [
+        {"path": "/mnt/data/oss/data/evaluate_results/robotwin/traj_diag_omega_perceiver_future_anticollapse_128_20260921_211035"}
+      ]
+    },
+    {
+      "name": "ComplementaryOmega",
+      "summaries": [
+        {"path": "/mnt/data/oss/data/evaluate_results/robotwin/mix5_complementary_omega_step118005/20261002_233617/summary.json", "episodes_per_domain": 100},
+        {"path": "/mnt/data/oss/data/evaluate_results/robotwin/mix5_complementary_omega_step118005/20261003_035840/summary.json", "episodes_per_domain": 100},
+        {"path": "/mnt/data/oss/data/evaluate_results/robotwin/mix5_complementary_omega_step118005/20261003_055421/summary.json", "episodes_per_domain": 100},
+        {"path": "/mnt/data/oss/data/evaluate_results/robotwin/mix5_complementary_omega_step118005/20261003_104757/summary.json", "episodes_per_domain": 100},
+        {"path": "/mnt/data/oss/data/evaluate_results/robotwin/mix5_complementary_omega_step118005/20261003_151137/summary.json", "episodes_per_domain": 100}
+      ]
+    },
+    {
+      "name": "RawOmegaSidecar",
+      "result_files": [
+        {"path": "/mnt/data/oss/data/evaluate_results/robotwin/mix5_complementary_omega_sidecar_step118005/20261004_131712/hanging_mug/_result_clean.txt", "task": "hanging_mug", "domain": "demo_clean"}
+      ]
+    },
+    {"name": "CommonPrivate", "note": "No completed benchmark imported yet"},
+    {"name": "PredictionFusion", "note": "No completed benchmark imported yet"},
+    {"name": "DisagreementRefinement", "note": "No completed benchmark imported yet"},
+    {"name": "CrossModalPrediction", "note": "Evaluation in progress; incomplete episodes are not scored"}
+  ]
+}

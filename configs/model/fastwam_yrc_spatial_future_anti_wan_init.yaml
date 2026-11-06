@@ -1,0 +1,7 @@
+defaults:
+  - fastwam_yrc_spatial_future_anti
+  - _self_
+
+# Single change vs GridPool + future anti: SpatialDiT initialized from Wan2.2.
+spatial_dit_pretrained_path: checkpoints/SpatialDiT_linear_interp_Wan22_alphascale_2048hdim_t0mod.pt
+spatial_rope_mode: none

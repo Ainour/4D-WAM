@@ -1,0 +1,5 @@
+defaults:
+  - fastwam_yrc_spatial_position
+  - _self_
+
+decision_mode: counterfactual

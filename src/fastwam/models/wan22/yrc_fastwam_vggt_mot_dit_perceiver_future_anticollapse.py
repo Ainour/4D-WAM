@@ -92,6 +92,17 @@ class FastWAMFutureAntiCollapse(FastWAMFuture):
         std = latents.float().std(dim=1, unbiased=False)
         return F.relu(float(target_std) - std).mean()
 
+    def _spatial_future_anti_loss(
+        self,
+        *,
+        noisy_spatial_future: torch.Tensor,
+        pred_spatial_future_velocity: torch.Tensor,
+        timestep_spatial: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Optional predicted-future regularizer hook; disabled for this baseline."""
+        del noisy_spatial_future, timestep_spatial
+        return pred_spatial_future_velocity.new_zeros((), dtype=torch.float32), {}
+
     def _fuse_geometry_streams(
         self,
         video_tokens: torch.Tensor,
@@ -242,6 +253,14 @@ class FastWAMFutureAntiCollapse(FastWAMFuture):
                 pred_sf, spatial_future_gt.detach()
             )
 
+        loss_spatial_future_anti, spatial_future_anti_metrics = (
+            self._spatial_future_anti_loss(
+                noisy_spatial_future=noisy_spatial_future,
+                pred_spatial_future_velocity=pred_sf,
+                timestep_spatial=timestep_spatial,
+            )
+        )
+
         # Anti-collapse on the representation we care about at infer time.
         loss_spatial_diversity = self._offdiag_cosine_mean(spatial_curr)
         loss_spatial_variance = self._latent_variance_hinge(
@@ -267,6 +286,7 @@ class FastWAMFutureAntiCollapse(FastWAMFuture):
             + self.loss_lambda_spatial_future * loss_spatial_future
             + self.loss_lambda_spatial_diversity * loss_spatial_diversity
             + self.loss_lambda_spatial_variance * loss_spatial_variance
+            + loss_spatial_future_anti
         )
 
         with torch.no_grad():
@@ -292,4 +312,5 @@ class FastWAMFutureAntiCollapse(FastWAMFuture):
             "metric_spatial_future_offdiag_cos": fut_offdiag,
             "metric_spatial_curr_feat_std": curr_feat_std,
         }
+        loss_dict.update(spatial_future_anti_metrics)
         return loss_total, loss_dict

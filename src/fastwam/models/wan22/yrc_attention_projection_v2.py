@@ -310,6 +310,78 @@ def build_projection_v2(
     }
 
 
+def _build_as_copy_validation(
+    attn_info: Dict[str, Any],
+    *,
+    latent_to_patch: np.ndarray,
+    patch_grid_hw: Tuple[int, int],
+    head_grid_hw: Tuple[int, int],
+    head_idx: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    """Build directly comparable maps for the isolated AS-copy variants."""
+    if "as_copy_attn_video_head" not in attn_info or "as_copy_attn_spatial" not in attn_info:
+        return None
+
+    def select(value: Any) -> np.ndarray:
+        if isinstance(value, torch.Tensor):
+            value = value.detach().float().cpu().numpy()
+        array = np.asarray(value, dtype=np.float32)
+        if array.ndim != 4:
+            raise ValueError(f"AS-copy attention must be [B,H,A,K], got {array.shape}")
+        array = array[0]
+        return array.mean(axis=0) if head_idx is None else array[int(head_idx)]
+
+    video_head = select(attn_info["as_copy_attn_video_head"])
+    spatial = select(attn_info["as_copy_attn_spatial"])
+    mode = str(attn_info.get("as_copy_mode", "unknown"))
+    head_tokens = int(head_grid_hw[0] * head_grid_hw[1])
+    if video_head.shape[-1] != head_tokens:
+        raise ValueError(
+            f"Recorded head attention has {video_head.shape[-1]} tokens, expected {head_tokens}."
+        )
+
+    groups: Dict[str, Dict[str, Any]] = {}
+    for name, ids in _action_groups(video_head.shape[0]).items():
+        source = video_head[ids].mean(axis=0).reshape(head_grid_hw)
+        copied_keys = spatial[ids].mean(axis=0)
+        if mode == "grid":
+            if copied_keys.size != head_tokens:
+                raise ValueError(
+                    f"Grid-copy spatial width={copied_keys.size}, expected {head_tokens}."
+                )
+            projected = copied_keys.reshape(head_grid_hw)
+            source_aligned = source
+        elif mode == "perceiver":
+            if latent_to_patch.shape[0] < copied_keys.size:
+                raise ValueError(
+                    "L2P has fewer latent rows than copied spatial weights: "
+                    f"{latent_to_patch.shape[0]} < {copied_keys.size}."
+                )
+            projected = (copied_keys @ latent_to_patch[: copied_keys.size]).reshape(
+                patch_grid_hw
+            )
+            source_aligned = _resize_probability(source, patch_grid_hw)
+        else:
+            raise ValueError(f"Unknown recorded as_copy_mode={mode!r}")
+
+        source_cond = _conditional(source_aligned)
+        projected_cond = _conditional(projected)
+        difference = np.abs(source_cond - projected_cond).astype(np.float32)
+        groups[name] = {
+            "source": source_cond,
+            "projected": projected_cond,
+            "difference": difference,
+            "copied_keys": copied_keys.astype(np.float32),
+            "source_mass": float(source.sum()),
+            "copied_mass": float(copied_keys.sum()),
+            "mass_abs_error": float(abs(source.sum() - copied_keys.sum())),
+            "max_abs_error": float(difference.max()),
+            "mean_abs_error": float(difference.mean()),
+            "agreement": _agreement(source_cond, projected_cond),
+        }
+    return {"mode": mode, "groups": groups}
+
+
 def save_attention_projection_v2(
     *,
     attn_info: Dict[str, Any],
@@ -340,6 +412,10 @@ def save_attention_projection_v2(
 
     payload: Dict[str, Any] = {
         "action_to_key": result["action_to_key"],
+        # Preserve the actual last-layer Perceiver cross-attention. This is
+        # [num_latents, num_patches] (typically 128 x 768), unlike the
+        # projected action→patch maps below.
+        "latent_to_patch_attn": _as_matrix(spatial_latent_to_patch_attn).astype(np.float32),
         "wan_input_rgb": result["mosaic"],
         "vggt_effective_rgb": result["head_effective_image"],
         "key_order": np.asarray(result["key_order"]),
@@ -349,9 +425,39 @@ def save_attention_projection_v2(
         "vggt_patch_size": np.int32(result["spatial_patch_size"]),
         "vggt_effective_hw": np.asarray(result["spatial_effective_hw"], dtype=np.int32),
     }
+    if "head_moe_gains" in attn_info:
+        from .yrc_head_moe_diagnostics import head_moe_numeric_payload
+
+        payload.update(head_moe_numeric_payload(attn_info))
+    if "vs_moe_mode" in attn_info:
+        from .yrc_video_spatial_moe_diagnostics import video_spatial_moe_payload
+
+        payload.update(video_spatial_moe_payload(attn_info))
+    # Preserve method-specific key-alignment diagnostics alongside the common
+    # action→modality projection. This lets analysis inspect what the variant
+    # actually added instead of inferring it from ordinary attention maps.
+    for name, value in attn_info.items():
+        if not str(name).startswith("vska_") or value is None:
+            continue
+        if torch.is_tensor(value):
+            value = value.detach().float().cpu().numpy()
+        payload[str(name)] = np.asarray(value)
     for group, maps in result["groups"].items():
         for name, value in maps.items():
             payload[f"{group}_{name}"] = value
+
+    copy_validation = _build_as_copy_validation(
+        attn_info,
+        latent_to_patch=_as_matrix(spatial_latent_to_patch_attn),
+        patch_grid_hw=result["patch_grid_hw"],
+        head_grid_hw=(result["geometry"].head_rows, result["geometry"].grid_hw[1]),
+        head_idx=head_idx,
+    )
+    if copy_validation is not None:
+        payload["as_copy_mode"] = np.asarray(copy_validation["mode"])
+        for group, values in copy_validation["groups"].items():
+            for name in ("source", "projected", "difference", "copied_keys"):
+                payload[f"as_copy_{group}_{name}"] = values[name]
 
     # Keep the temporary file on the destination filesystem: NAS and /tmp can
     # be different mounts, where os.replace would fail with EXDEV.
@@ -387,6 +493,22 @@ def save_attention_projection_v2(
         ],
         "metrics": result["metrics"],
     }
+    if "head_moe_gains" in attn_info:
+        metadata["attention_semantics"] = attn_info["attention_semantics"]
+        metadata["display"] = "Conditional spatial heatmaps; NPZ stores gate-scaled weights, head gains, and pre-gate probabilities"
+    if "vs_moe_mode" in attn_info:
+        metadata["attention_semantics"] = attn_info["attention_semantics"]
+        metadata["display"] = "Source attribution heatmaps; NPZ stores actual expert contributions and router weights"
+    if copy_validation is not None:
+        metadata["as_copy_validation"] = {
+            "mode": copy_validation["mode"],
+            "groups": {
+                group: {key: value for key, value in values.items() if key not in {
+                    "source", "projected", "difference", "copied_keys"
+                }}
+                for group, values in copy_validation["groups"].items()
+            },
+        }
     with open(os.path.join(numeric_dir, f"{prefix}.json"), "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2, allow_nan=True)
 
@@ -425,10 +547,49 @@ def save_attention_projection_v2(
             axes[row, 4].axis("off")
         fig.suptitle(
             f"Geometry-aware action attention · step={step_idx}, layer={layer_idx}, {head_suffix}\n"
-            "Rows retain action timing; probabilities are saved unmodified in NPZ",
+            + ("Source attribution; actual expert contributions and gates are saved in NPZ"
+               if "vs_moe_mode" in attn_info else
+               "Rows retain action timing; gate-scaled weights and gains are saved in NPZ"
+               if "head_moe_gains" in attn_info
+               else "Rows retain action timing; probabilities are saved unmodified in NPZ"),
             fontsize=13,
         )
         fig.tight_layout()
         fig.savefig(os.path.join(image_dir, f"{prefix}.png"), dpi=170, bbox_inches="tight")
         plt.close(fig)
+
+        if copy_validation is not None:
+            copy_dir = os.path.join(save_dir, "projection_v2", "as_copy_validation")
+            os.makedirs(copy_dir, exist_ok=True)
+            copy_groups = list(copy_validation["groups"].items())
+            fig, axes = plt.subplots(
+                len(copy_groups), 3, figsize=(12, 3.6 * len(copy_groups)), squeeze=False
+            )
+            for row, (group, values) in enumerate(copy_groups):
+                _plot_overlay(axes[row, 0], result["head_effective_image"], values["source"])
+                axes[row, 0].set_title(f"{group}: copied source A→V(head)")
+                axes[row, 0].axis("off")
+                _plot_overlay(
+                    axes[row, 1], result["head_effective_image"], values["projected"]
+                )
+                agreement = values["agreement"]
+                axes[row, 1].set_title(
+                    f"effective copied A→S · cos={agreement['cosine_similarity']:.4f}\n"
+                    f"mass error={values['mass_abs_error']:.2e}"
+                )
+                axes[row, 1].axis("off")
+                im = axes[row, 2].imshow(values["difference"], cmap="magma")
+                axes[row, 2].set_title(
+                    f"|conditional difference| · max={values['max_abs_error']:.2e}"
+                )
+                axes[row, 2].axis("off")
+                fig.colorbar(im, ax=axes[row, 2], fraction=0.046, pad=0.04)
+            fig.suptitle(
+                f"AS-copy validation · {copy_validation['mode']} · step={step_idx}, "
+                f"layer={layer_idx}, {head_suffix}",
+                fontsize=13,
+            )
+            fig.tight_layout()
+            fig.savefig(os.path.join(copy_dir, f"{prefix}.png"), dpi=170, bbox_inches="tight")
+            plt.close(fig)
     return metadata

@@ -1,0 +1,6 @@
+defaults:
+  - fastwam_yrc_as_copy_dynamic_alpha
+  - _self_
+_target_: fastwam.models.wan22.yrc_fastwam_as_copy_alpha_bounded.create_alpha_bounded
+# Bound the DYNAMIC correction in logit units, not alpha units.
+as_dynamic_alpha_max_delta: 1.0

@@ -1,0 +1,18 @@
+defaults:
+  - fastwam
+  - _self_
+
+_target_: fastwam.runtime.create_yrc_fastwam_vggt_mot_dit_video_guided_raw_omega_direct
+vggt_pretrained_path: "/mnt/data/oss/data/model/vggt-omega/vggt_omega_1b_512.pt"
+vggt_type: vggt_omega
+
+# There are no spatial tokens, spatial expert, Perceiver, or spatial scheduler.
+# The frozen raw Omega map is used only as a value memory.
+vgro_omega_dim: 2048
+vgro_omega_grid_hw: [24, 32]
+vgro_video_grid_hw: [12, 10]
+vgro_head_grid_hw: [8, 10]
+vgro_layers: [6, 7, 8, 11, 12]
+vgro_detach_video_attention: true
+vgro_detach_routing_mass: true
+vgro_gate_init: 0.0

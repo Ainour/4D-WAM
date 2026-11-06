@@ -199,7 +199,7 @@ def test_joint_and_cached_action_paths_use_the_same_fusion(kind, monkeypatch):
     monkeypatch.setattr(
         MoT,
         "_mixed_attention",
-        lambda self, q_cat, k_cat, v_cat, attention_mask: torch.zeros_like(q_cat),
+        lambda self, q_cat, k_cat, v_cat, attention_mask, **kwargs: torch.zeros_like(q_cat),
     )
     total = 120 + 7 + 7 + 5
     q_joint = torch.randn(2, total, 8)
@@ -211,3 +211,37 @@ def test_joint_and_cached_action_paths_use_the_same_fusion(kind, monkeypatch):
     mot._reset_ifr()
     cached = mot._mixed_attention(q_joint[:, -5:], k, v, mask[-5:])
     torch.testing.assert_close(joint, cached)
+
+
+def test_fusion_variant_forwards_actual_layer_metadata_to_mot(monkeypatch):
+    """Recorder must not collapse every fusion layer into layer zero."""
+    mot = MoT.__new__(MoT)
+    nn.Module.__init__(mot)
+    mot.num_layers = 2
+    mot.num_heads = 2
+    mot.attn_head_dim = 4
+    upgrade_mot_with_fusion_recommendation(
+        mot,
+        kind="multiscale_deformable",
+        deformable_points=2,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    seen = []
+
+    def fake_base(self, q_cat, k_cat, v_cat, attention_mask, **metadata):
+        seen.append(metadata)
+        return torch.zeros_like(q_cat)
+
+    monkeypatch.setattr(MoT, "_mixed_attention", fake_base)
+    q = torch.randn(1, 3, 8)
+    mask = torch.ones(3, 3, dtype=torch.bool)
+    mot._mixed_attention(
+        q, q, q, mask, layer_idx=7, expert_order=["action"],
+        seq_lens=[3], query_mode="action_only",
+        key_expert_order=["video", "action"], key_seq_lens=[1, 2],
+    )
+    assert seen[0]["layer_idx"] == 7
+    assert seen[0]["query_mode"] == "action_only"
+    assert seen[0]["key_expert_order"] == ["video", "action"]
+    assert seen[0]["key_seq_lens"] == [1, 2]

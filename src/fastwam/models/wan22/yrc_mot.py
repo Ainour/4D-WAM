@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import inspect
+import json
+import math
+import os
 from typing import Dict, List, Optional, Sequence, Set
 
 import torch
@@ -43,7 +46,12 @@ class MoT(nn.Module):
         self._record_enabled = False
         self._record_layers: Optional[Set[int]] = None
         self._attn_weights_buffer: List[dict] = []
+        self._qk_stats_buffer: List[dict] = []
+        self._qk_invocation = 0
         self._vis_cache_meta: Dict[str, int] = {}
+        # Evaluation-only causal diagnostics. The default None preserves the
+        # original FlashAttention path and checkpoint semantics exactly.
+        self._attention_intervention: Optional[dict] = None
 
         for name in self.expert_order[1:]:
             expert = self.mixtures[name]
@@ -88,6 +96,180 @@ class MoT(nn.Module):
         self._attn_weights_buffer = []
         return weights
 
+    def reset_qk_stats(self) -> None:
+        self._qk_stats_buffer = []
+
+    @staticmethod
+    def _qk_value_summary(tensor: torch.Tensor) -> dict:
+        """Compact value-range summary; quantiles use a deterministic sample."""
+        x = tensor.detach().float().reshape(-1)
+        if x.numel() == 0:
+            return {}
+        sample = x if x.numel() <= 65536 else x[::max(1, x.numel() // 65536)][:65536]
+        qs = torch.quantile(sample, torch.tensor([0.01, 0.5, 0.99], device=sample.device))
+        summary = torch.cat((
+            torch.stack((x.min(), x.max(), x.mean(), x.std(unbiased=False), x.square().mean().sqrt())),
+            qs,
+        )).cpu().tolist()
+        return {
+            "min": summary[0], "max": summary[1], "mean": summary[2], "std": summary[3],
+            "rms": summary[4], "p01": summary[5], "p50": summary[6], "p99": summary[7],
+            "n": int(x.numel()),
+        }
+
+    def dump_qk_stats(self, output_dir: str) -> None:
+        if not output_dir or not self._qk_stats_buffer:
+            return
+        os.makedirs(output_dir, exist_ok=True)
+        with open(os.path.join(output_dir, "qk_stats.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"invocation": self._qk_invocation, "rows": self._qk_stats_buffer}) + "\n")
+        self._qk_invocation += 1
+        self._qk_stats_buffer = []
+
+    def _record_qk_stats(self, q_h, k_h, v_h, scores, *, layer_idx,
+                         expert_order, seq_lens, query_mode, key_expert_order, key_seq_lens):
+        if os.environ.get("FASTWAM_QK_STATS", "0") != "1" or self.training:
+            return
+        q_names = list(expert_order or [query_mode])
+        q_lens = list(seq_lens or [q_h.shape[2]])
+        k_names = list(key_expert_order or q_names)
+        k_lens = list(key_seq_lens or seq_lens or [k_h.shape[2]])
+        row = {"layer": int(layer_idx), "phase": str(query_mode),
+               "denoise_step": int(getattr(self, "_qk_denoise_step", -1)),
+               "features": {}, "qk_logits": {}}
+        q_offset = 0
+        for name, length in zip(q_names, q_lens):
+            end = q_offset + int(length)
+            row["features"].setdefault(name, {})["q_rotary"] = self._qk_value_summary(q_h[:, :, q_offset:end])
+            q_offset = end
+        k_offset = 0
+        for name, length in zip(k_names, k_lens):
+            end = k_offset + int(length)
+            row["features"].setdefault(name, {})["k_rotary"] = self._qk_value_summary(k_h[:, :, k_offset:end])
+            row["features"].setdefault(name, {})["v_projected"] = self._qk_value_summary(v_h[:, :, k_offset:end])
+            k_offset = end
+        if scores is not None:
+            q_offset = 0
+            for q_name, q_len in zip(q_names, q_lens):
+                k_offset = 0
+                for k_name, k_len in zip(k_names, k_lens):
+                    part = scores[:, :, q_offset:q_offset + int(q_len), k_offset:k_offset + int(k_len)]
+                    row["qk_logits"][f"{q_name}->{k_name}"] = self._qk_value_summary(part)
+                    k_offset += int(k_len)
+                q_offset += int(q_len)
+        self._qk_stats_buffer.append(row)
+
+    def set_attention_intervention(
+        self,
+        *,
+        mode: str,
+        modality: str,
+        fraction: float,
+        layers: Optional[Sequence[int]] = None,
+        seed: int = 0,
+    ) -> None:
+        """Enable an evaluation-only action-attention counterfactual.
+
+        ``remove_*`` deletes selected keys from the target modality while
+        leaving other modalities intact. ``keep_*`` retains only selected
+        keys inside the target modality. Selection is independently computed
+        for every batch/head/action-query row from the current layer logits.
+        """
+        if self.training:
+            raise ValueError("Attention interventions are evaluation-only; call eval() first.")
+        if mode not in {"identity", "remove_top", "remove_random", "keep_top", "keep_random"}:
+            raise ValueError(f"Unsupported attention intervention mode: {mode}")
+        if modality not in {"video", "spatial", "action"}:
+            raise ValueError(f"Unsupported attention intervention modality: {modality}")
+        if not 0.0 < float(fraction) <= 1.0:
+            raise ValueError(f"Attention intervention fraction must be in (0,1], got {fraction}")
+        self._attention_intervention = {
+            "mode": str(mode),
+            "modality": str(modality),
+            "fraction": float(fraction),
+            "layers": None if layers is None else tuple(sorted({int(layer) for layer in layers})),
+            "seed": int(seed),
+        }
+
+    def clear_attention_intervention(self) -> None:
+        """Restore the unmodified attention path after a diagnostic run."""
+        self._attention_intervention = None
+
+    def _attention_intervention_applies(self, layer_idx: int, query_mode: str) -> bool:
+        spec = self._attention_intervention
+        if spec is None or query_mode != "action_only":
+            return False
+        layers = spec["layers"]
+        return layers is None or int(layer_idx) in layers
+
+    def _intervention_mask(
+        self,
+        *,
+        scores: torch.Tensor,
+        base_mask: torch.Tensor,
+        layer_idx: int,
+        query_mode: str,
+        key_expert_order: Optional[List[str]],
+        key_seq_lens: Optional[List[int]],
+    ) -> torch.Tensor:
+        """Return a per-head mask after applying the configured intervention."""
+        spec = self._attention_intervention
+        if not self._attention_intervention_applies(layer_idx, query_mode):
+            return base_mask
+        if spec["mode"] == "identity":
+            return base_mask
+        layers = spec["layers"]
+        if layers is not None and int(layer_idx) not in layers:
+            return base_mask
+        if not key_expert_order or not key_seq_lens:
+            raise ValueError("Attention intervention requires explicit key expert layout.")
+        if len(key_expert_order) != len(key_seq_lens):
+            raise ValueError("Attention intervention key names/lengths do not align.")
+        modality = spec["modality"]
+        if modality not in key_expert_order:
+            raise ValueError(
+                f"Intervention modality {modality!r} absent from key order {key_expert_order}."
+            )
+        modality_idx = key_expert_order.index(modality)
+        start = sum(int(length) for length in key_seq_lens[:modality_idx])
+        stop = start + int(key_seq_lens[modality_idx])
+        if stop > scores.shape[-1]:
+            raise ValueError(
+                f"Intervention key slice [{start}:{stop}] exceeds key length {scores.shape[-1]}."
+            )
+
+        mask = base_mask.expand_as(scores).clone()
+        allowed = mask[..., start:stop]
+        target_len = stop - start
+        select_count = max(1, int(math.ceil(float(spec["fraction"]) * target_len)))
+        if int(allowed.sum(dim=-1).min().item()) < select_count:
+            raise ValueError(
+                f"Only {int(allowed.sum(dim=-1).min().item())} allowed {modality} keys, "
+                f"cannot select {select_count}."
+            )
+        mode = spec["mode"]
+        if mode.endswith("top"):
+            ranking = scores[..., start:stop].masked_fill(~allowed, float("-inf"))
+        else:
+            generator = torch.Generator(device=scores.device)
+            generator.manual_seed(int(spec["seed"]) + 1009 * int(layer_idx))
+            ranking = torch.rand(
+                scores[..., start:stop].shape,
+                generator=generator,
+                device=scores.device,
+                dtype=torch.float32,
+            ).masked_fill(~allowed, float("-inf"))
+        indices = ranking.topk(select_count, dim=-1).indices
+        selected = torch.zeros_like(allowed)
+        selected.scatter_(-1, indices, True)
+        if mode.startswith("remove"):
+            mask[..., start:stop] = allowed & ~selected
+        else:
+            mask[..., start:stop] = allowed & selected
+        if not bool(mask.any(dim=-1).all()):
+            raise ValueError("Attention intervention masked every key for at least one query.")
+        return mask
+
     @staticmethod
     def _split_modulation(block, t_mod: torch.Tensor):
         has_seq = len(t_mod.shape) == 4
@@ -126,36 +308,94 @@ class MoT(nn.Module):
             and (not self.training)
             and (self._record_layers is None or int(layer_idx) in self._record_layers)
         )
+        should_stats = os.environ.get("FASTWAM_QK_STATS", "0") == "1" and not self.training
+        should_intervene = self._attention_intervention_applies(layer_idx, query_mode)
 
         def _forward(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-            if not should_record:
+            if not should_record and not should_stats and not should_intervene:
                 return flash_attention(q=q, k=k, v=v, num_heads=self.num_heads, ctx_mask=attn_mask)
 
             q_h = rearrange(q, "b s (n d) -> b n s d", n=self.num_heads)
             k_h = rearrange(k, "b s (n d) -> b n s d", n=self.num_heads)
             v_h = rearrange(v, "b s (n d) -> b n s d", n=self.num_heads)
-            out = F.scaled_dot_product_attention(
-                q_h, k_h, v_h, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
-            )
+            sdpa_out = None
+            if not should_intervene:
+                sdpa_out = F.scaled_dot_product_attention(
+                    q_h, k_h, v_h, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
+                )
+
+            if should_stats and query_mode != "action_only" and not should_intervene and not should_record:
+                self._record_qk_stats(
+                    q_h, k_h, v_h, None, layer_idx=layer_idx,
+                    expert_order=expert_order, seq_lens=seq_lens,
+                    query_mode=query_mode, key_expert_order=key_expert_order,
+                    key_seq_lens=key_seq_lens,
+                )
+                return rearrange(sdpa_out, "b n s d -> b s (n d)", n=self.num_heads)
 
             scores = torch.einsum("bhqd,bhkd->bhqk", q_h, k_h) * (q_h.shape[-1] ** -0.5)
+            if should_stats:
+                self._record_qk_stats(
+                    q_h, k_h, v_h, scores, layer_idx=layer_idx,
+                    expert_order=expert_order, seq_lens=seq_lens,
+                    query_mode=query_mode, key_expert_order=key_expert_order,
+                    key_seq_lens=key_seq_lens,
+                )
             mask = attn_mask
             while mask.ndim < 4:
                 mask = mask.unsqueeze(0)
-            scores = scores.masked_fill(~mask.bool(), float("-inf"))
-            weights = F.softmax(scores, dim=-1)
-            self._attn_weights_buffer.append(
-                {
-                    "attn_weights": weights.detach(),
-                    "attn_weights_avg": weights.mean(dim=1).detach(),
-                    "layer_idx": int(layer_idx),
-                    "expert_order": list(expert_order or self.expert_order),
-                    "seq_lens": list(seq_lens) if seq_lens is not None else None,
-                    "query_mode": str(query_mode),
-                    "key_expert_order": list(key_expert_order or expert_order or self.expert_order),
-                    "key_seq_lens": list(key_seq_lens or seq_lens) if (key_seq_lens or seq_lens) is not None else None,
-                }
+            mask = mask.bool().expand_as(scores)
+            mask = self._intervention_mask(
+                scores=scores,
+                base_mask=mask,
+                layer_idx=layer_idx,
+                query_mode=query_mode,
+                key_expert_order=key_expert_order,
+                key_seq_lens=key_seq_lens,
             )
+            scores = scores.masked_fill(~mask, float("-inf"))
+            weights = F.softmax(scores, dim=-1)
+            out = (
+                torch.matmul(weights.to(dtype=v_h.dtype), v_h)
+                if should_intervene
+                else sdpa_out
+            )
+            if should_record:
+                recorded_key_order = list(key_expert_order or expert_order or self.expert_order)
+                recorded_key_lens = list(key_seq_lens or seq_lens or [])
+                # Cached action-query attention may omit sequence metadata in
+                # older experiment branches. Recover the cached video/spatial
+                # split from the metadata set by infer_action, and infer the
+                # remaining (normally action) suffix from K's actual length.
+                if not recorded_key_lens and (
+                    query_mode == "action_only" or "action" in recorded_key_order
+                ):
+                    known = {
+                        "video": int(self._vis_cache_meta.get("video", 0)),
+                        "spatial": int(self._vis_cache_meta.get("spatial", 0)),
+                    }
+                    if all(name in known or name == "action" for name in recorded_key_order):
+                        prefix = sum(known.get(name, 0) for name in recorded_key_order)
+                        residual = int(k_cat.shape[1]) - prefix
+                        if residual >= 0:
+                            recorded_key_lens = [
+                                residual if name == "action" else known[name]
+                                for name in recorded_key_order
+                            ]
+                self._attn_weights_buffer.append(
+                    {
+                        "attn_weights": weights.detach(),
+                        "attn_weights_avg": weights.mean(dim=1).detach(),
+                        "layer_idx": int(layer_idx),
+                        "expert_order": list(expert_order or self.expert_order),
+                        "seq_lens": list(seq_lens) if seq_lens is not None else None,
+                        "query_mode": str(query_mode),
+                        "key_expert_order": recorded_key_order,
+                        "key_seq_lens": recorded_key_lens or None,
+                        "attention_intervention": dict(self._attention_intervention or {}),
+                    }
+                )
+
             return rearrange(out, "b n s d -> b s (n d)", n=self.num_heads)
 
         if self.mot_checkpoint_mixed_attn and self.training:

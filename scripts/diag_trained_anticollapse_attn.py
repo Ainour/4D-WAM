@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Visualize **trained** future_anticollapse attention on RGB (one frame / task).
+"""Visualize trained FastWAM attention on RGB (one frame / task).
 
 Loads omega_perceiver_future_anticollapse (default step_118005, lat=128), runs a
 short ``infer_action`` with MoT attn dump, and writes image overlays under
@@ -84,35 +84,79 @@ def _resize_rgb(image: np.ndarray, size_wh: tuple[int, int]) -> np.ndarray:
     )
 
 
-def _robotwin_stitch(frame_hwc: np.ndarray) -> np.ndarray:
+def _robotwin_stitch(
+    head_hwc: np.ndarray,
+    left_wrist_hwc: np.ndarray,
+    right_wrist_hwc: np.ndarray,
+) -> np.ndarray:
     """Match FastWAM robotwin concat: head 320x256 + wrists 160x128 → 320x384."""
-    head = _resize_rgb(frame_hwc, (320, 256))
-    left = _resize_rgb(frame_hwc, (160, 128))
-    right = _resize_rgb(frame_hwc, (160, 128))
+    head = _resize_rgb(head_hwc, (320, 256))
+    left = _resize_rgb(left_wrist_hwc, (160, 128))
+    right = _resize_rgb(right_wrist_hwc, (160, 128))
     return np.concatenate([head, np.concatenate([left, right], axis=1)], axis=0)
 
 
-def load_model(ckpt: Path, stats: Path, task_cfg: str, latents: int, device: str):
-    GlobalHydra.instance().clear()
-    initialize_config_dir(config_dir=str(ROOT / "configs"), version_base=None)
-    cfg = compose(
-        config_name="sim_robotwin",
-        overrides=[
+def load_model(
+    ckpt: Path,
+    stats: Path,
+    task_cfg: str,
+    latents: int,
+    device: str,
+    model_overrides: list[str] | None = None,
+    eval_config: Path | None = None,
+):
+    if eval_config is not None:
+        cfg = OmegaConf.load(eval_config)
+        if str(OmegaConf.select(cfg, "ckpt")) != str(ckpt):
+            raise ValueError(f"Checkpoint mismatch: {eval_config} vs {ckpt}")
+        if str(OmegaConf.select(cfg, "EVALUATION.dataset_stats_path")) != str(stats):
+            raise ValueError(f"Dataset stats mismatch: {eval_config} vs {stats}")
+        if model_overrides:
+            raise ValueError("--eval-config already fixes model settings; do not add --model-override")
+        OmegaConf.update(cfg, "model.load_text_encoder", False, merge=False)
+        OmegaConf.update(cfg, "model.skip_dit_load_from_pretrain", True, merge=False)
+        if OmegaConf.select(cfg, "model.vggt_pretrained_path") is not None:
+            OmegaConf.update(cfg, "model.vggt_pretrained_path", DEFAULT_VGGT, merge=False)
+    else:
+        GlobalHydra.instance().clear()
+        initialize_config_dir(config_dir=str(ROOT / "configs"), version_base=None)
+        video_action_only = task_cfg.endswith("_direct_control")
+        overrides = [
             f"task={task_cfg}",
             f"ckpt={ckpt}",
             f"EVALUATION.dataset_stats_path={stats}",
-            f"model.vggt_pretrained_path={DEFAULT_VGGT}",
-            f"model.spatial_perceiver_num_latents={latents}",
             "model.load_text_encoder=false",
             "model.skip_dit_load_from_pretrain=true",
-        ],
-    )
+        ]
+        if not video_action_only:
+            overrides.append(f"model.vggt_pretrained_path={DEFAULT_VGGT}")
+        overrides.extend(model_overrides or [])
+        cfg = compose(config_name="sim_robotwin", overrides=overrides)
+    # Pure Direct models intentionally have no Perceiver.  Keep the CLI
+    # override for Perceiver variants, but do not inject a foreign field into
+    # Direct's structured Hydra config.
+    if eval_config is None and OmegaConf.select(cfg, "model.spatial_perceiver_num_latents") is not None:
+        OmegaConf.update(
+            cfg,
+            "model.spatial_perceiver_num_latents",
+            int(latents),
+            merge=False,
+        )
     model_cfg = OmegaConf.create(OmegaConf.to_container(cfg.model, resolve=True))
     target = model_cfg.pop("_target_")
     factory = get_method(target)
-    allowed = set(inspect.signature(factory).parameters.keys())
-    filtered = {k: v for k, v in model_cfg.items() if k in allowed}
-    dropped = sorted(set(model_cfg.keys()) - allowed)
+    signature = inspect.signature(factory)
+    accepts_extra = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
+    allowed = set(signature.parameters.keys())
+    filtered = (
+        dict(model_cfg)
+        if accepts_extra
+        else {k: v for k, v in model_cfg.items() if k in allowed}
+    )
+    dropped = [] if accepts_extra else sorted(set(model_cfg.keys()) - allowed)
     if dropped:
         print(f"[info] drop unused model keys: {dropped}")
     model = factory(**filtered, model_dtype=torch.bfloat16, device=device)
@@ -174,14 +218,28 @@ def main() -> None:
     parser.add_argument("--ckpt", type=Path, default=DEFAULT_CKPT)
     parser.add_argument("--stats", type=Path, default=DEFAULT_STATS)
     parser.add_argument("--task-cfg", type=str, default=DEFAULT_TASK_CFG)
+    parser.add_argument("--eval-config", type=Path, default=None,
+                        help="Use the exact resolved eval YAML used for success-rate testing.")
     parser.add_argument("--latents", type=int, default=128)
+    parser.add_argument(
+        "--model-override", action="append", default=[],
+        help="Hydra model override; repeat for checkpoint-specific training settings.",
+    )
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--episode", type=int, default=0)
     parser.add_argument("--frame-index", type=int, default=-1)
     parser.add_argument("--camera", type=str, default="cam_high")
+    parser.add_argument("--left-wrist-camera", type=str, default="cam_left_wrist")
+    parser.add_argument("--right-wrist-camera", type=str, default="cam_right_wrist")
     parser.add_argument("--num-inference-steps", type=int, default=10)
     parser.add_argument("--vis-steps", type=str, default="0,-1")
     parser.add_argument("--vis-layers", type=str, default="0,14,29")
+    parser.add_argument(
+        "--vis-tag",
+        type=str,
+        default="anticollapse",
+        help="Label used in attention dump directories and filenames.",
+    )
     parser.add_argument(
         "--out-dir",
         type=Path,
@@ -198,7 +256,9 @@ def main() -> None:
     print(f"[trained-attn] out={args.out_dir}")
 
     model, processor, cfg = load_model(
-        args.ckpt, args.stats, args.task_cfg, args.latents, device
+        args.ckpt, args.stats, args.task_cfg, args.latents, device,
+        model_overrides=args.model_override,
+        eval_config=args.eval_config,
     )
     proprio = _proprio(model, processor)
     horizon = cfg.EVALUATION.action_horizon
@@ -210,10 +270,13 @@ def main() -> None:
 
     summary = {
         "ckpt": str(args.ckpt),
-        "latents": args.latents,
+        "latents": OmegaConf.select(cfg, "model.spatial_perceiver_num_latents") or args.latents,
         "num_inference_steps": args.num_inference_steps,
         "vis_steps": vis_steps,
         "vis_layers": vis_layers,
+        "vis_tag": args.vis_tag,
+        "model_overrides": args.model_override,
+        "eval_config": str(args.eval_config) if args.eval_config else None,
         "tasks": {},
     }
     gallery = args.out_dir / "_gallery"
@@ -221,13 +284,10 @@ def main() -> None:
     for task_name in args.tasks:
         print("=" * 60, task_name)
         ds = args.data_root / task_name
-        mp4 = (
-            ds
-            / "videos"
-            / "chunk-000"
-            / f"observation.images.{args.camera}"
-            / f"episode_{args.episode:06d}.mp4"
-        )
+        video_root = ds / "videos" / "chunk-000"
+        mp4 = video_root / f"observation.images.{args.camera}" / f"episode_{args.episode:06d}.mp4"
+        left_mp4 = video_root / f"observation.images.{args.left_wrist_camera}" / f"episode_{args.episode:06d}.mp4"
+        right_mp4 = video_root / f"observation.images.{args.right_wrist_camera}" / f"episode_{args.episode:06d}.mp4"
         task_str = load_task_from_dataset(0, ds)
         emb = load_text_embed_cache(task=task_str, cache_dir=args.cache_dir)
         ctx = emb["context"].clone()
@@ -238,7 +298,9 @@ def main() -> None:
         context_mask = mask.unsqueeze(0).to(device=model.device, dtype=torch.bool)
 
         rgb = _read_rgb_frame(mp4, args.frame_index)
-        stitch = _robotwin_stitch(rgb)
+        left_rgb = _read_rgb_frame(left_mp4, args.frame_index)
+        right_rgb = _read_rgb_frame(right_mp4, args.frame_index)
+        stitch = _robotwin_stitch(rgb, left_rgb, right_rgb)
         image = (
             torch.from_numpy(stitch)
             .permute(2, 0, 1)
@@ -247,23 +309,36 @@ def main() -> None:
         )
         image = image * (2.0 / 255.0) - 1.0
 
-        # VGGT: 3 identical cams from this frame (same as smoke helper)
+    # Preserve actual camera identity/order for VGGT instead of repeating the
+    # head image. This matters for spatial attention and patch projection.
         cams = torch.stack(
-            [torch.from_numpy(rgb).permute(2, 0, 1).contiguous() for _ in range(3)],
+        [
+            torch.from_numpy(view).permute(2, 0, 1).contiguous()
+            for view in (rgb, left_rgb, right_rgb)
+        ],
             dim=0,
         )
-        vggt = processor.load_and_preprocess_images(cams)
-        if not isinstance(vggt, torch.Tensor):
-            vggt = torch.stack(list(vggt), dim=0)
-        vggt = vggt.to(device=model.device, dtype=model.torch_dtype)
+        infer_parameters = inspect.signature(model.infer_action).parameters
+        if "vggt_image_is_pad" in infer_parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in infer_parameters.values()
+        ):
+            vggt = processor.load_and_preprocess_images(cams)
+            if not isinstance(vggt, torch.Tensor):
+                vggt = torch.stack(list(vggt), dim=0)
+            vggt = vggt.to(device=model.device, dtype=model.torch_dtype)
+        else:
+            vggt = None
 
         task_vis = args.out_dir / task_name
         task_vis.mkdir(parents=True, exist_ok=True)
         Image.fromarray(rgb).save(task_vis / "rgb_cam_high.png")
+        Image.fromarray(left_rgb).save(task_vis / "rgb_cam_left_wrist.png")
+        Image.fromarray(right_rgb).save(task_vis / "rgb_cam_right_wrist.png")
         Image.fromarray(stitch).save(task_vis / "rgb_stitch_robotwin.png")
 
         with torch.no_grad():
-            out = model.infer_action(
+            infer_kwargs = dict(
                 prompt=None,
                 context=context,
                 context_mask=context_mask,
@@ -274,13 +349,15 @@ def main() -> None:
                 seed=0,
                 rand_device="cpu",
                 tiled=False,
-                vggt_image_is_pad=vggt,
                 vis_dir=str(task_vis),
                 vis_steps=vis_steps,
                 vis_layers=vis_layers,
-                vis_tag=f"anticollapse_{task_name}",
+                vis_tag=f"{args.vis_tag}_{task_name}",
                 enable_attn_vis=True,
             )
+            if vggt is not None:
+                infer_kwargs["vggt_image_is_pad"] = vggt
+            out = model.infer_action(**infer_kwargs)
 
         copied = _collect_gallery(task_vis, gallery, task_name)
         rec = {
@@ -288,6 +365,8 @@ def main() -> None:
             "task_instruction": task_str,
             "prompt": emb["prompt"],
             "mp4": str(mp4),
+            "left_wrist_mp4": str(left_mp4),
+            "right_wrist_mp4": str(right_mp4),
             "vis_dir": str(task_vis),
             "gallery_copies": copied,
             "action_shape": list(out["action"].shape) if isinstance(out, dict) and "action" in out else None,
@@ -301,7 +380,7 @@ def main() -> None:
         json.dump(summary, f, indent=2, ensure_ascii=False)
 
     readme = [
-        "# Trained future_anticollapse attention on RGB",
+        f"# Trained {args.vis_tag} attention on RGB",
         "",
         f"- ckpt: `{args.ckpt}`",
         f"- latents: {args.latents}",
