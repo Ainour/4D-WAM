@@ -29,6 +29,23 @@ description: 新服务器接入 FastWAM 的外部入口 skill。教尚未拥有�
 `codex-skills` 基于 `main`，只额外包含 `.codex/skills/`。如果以后 `main` 已经包含这些
 skill，优先用 `main`；当前用 `codex-skills`。
 
+## 一键安装两个 skill（新服务器）
+
+目标机有网络和 git 时，先只取 skill，不碰已有代码：
+
+```bash
+tmp=$(mktemp -d)
+git clone --depth 1 --branch codex-skills \
+  https://github.com/Ainour/4D-WAM.git "$tmp/4D-WAM"
+mkdir -p "$HOME/.codex/skills"
+cp -a "$tmp/4D-WAM/.codex/skills/fastwam-onboarding" "$HOME/.codex/skills/"
+cp -a "$tmp/4D-WAM/.codex/skills/fastwam-github-fetch" "$HOME/.codex/skills/"
+rm -rf "$tmp"
+```
+
+然后让 agent 读取 `~/.codex/skills/fastwam-onboarding/SKILL.md`，按本文继续。
+这一步只安装 skill，不 clone 训练代码、不改环境。
+
 ## 第 0 步：确认前提
 
 先向用户确认：
